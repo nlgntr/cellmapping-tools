@@ -23,6 +23,23 @@ class TestFormatNominatimLabel(unittest.TestCase):
         }
         self.assertEqual(format_nominatim_label(payload), "National Gallery")
 
+    def test_prefers_road_over_residential_building_name(self) -> None:
+        house_payload = {
+            "category": "building",
+            "type": "house",
+            "name": "Rose Cottage",
+            "address": {"road": "High Street", "city": "London"},
+        }
+        self.assertEqual(format_nominatim_label(house_payload), "High Street")
+
+        station_payload = {
+            "category": "railway",
+            "type": "station",
+            "name": "Charing Cross",
+            "address": {"road": "The Strand", "city": "London"},
+        }
+        self.assertEqual(format_nominatim_label(station_payload), "Charing Cross")
+
     def test_prefers_road_when_name_is_postcode_or_non_poi(self) -> None:
         postcode_payload = {
             "class": "building",

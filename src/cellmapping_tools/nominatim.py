@@ -20,10 +20,10 @@ NOMINATIM_USER_AGENT = (
 DEFAULT_MIN_INTERVAL_S = 1.1  # Respects OSM Nominatim's 1 req/s usage policy.
 
 _UK_POSTCODE_RE = re.compile(r"^[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}$", re.IGNORECASE)
+# Omit "building" so private residential house names (`building=house`) fall back to `address.road`.
 _POI_CATEGORIES = frozenset(
     {
         "amenity",
-        "building",
         "leisure",
         "shop",
         "tourism",

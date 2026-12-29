@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cellmapping-tools"
-version = "0.2.5"
+version = "0.2.6"
 description = "CLI utilities for UK mobile cell mapping and CellDex (.cdx) files"
 readme = "README.md"
 license = "Apache-2.0"
