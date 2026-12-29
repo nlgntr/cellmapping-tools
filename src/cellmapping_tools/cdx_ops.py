@@ -28,6 +28,7 @@ from typing import Any
 
 from cellmapping_tools import __version__
 from cellmapping_tools.celldex import (
+    NCI_BITS,
     _split_kv,
     _split_line,
     format_coordinate,
@@ -50,6 +51,70 @@ UK_COMMERCIAL_LTE_BANDS: frozenset[int] = frozenset({1, 3, 7, 8, 20, 28, 32, 38,
 UK_COMMERCIAL_NR_BANDS: frozenset[int] = frozenset({1, 3, 7, 8, 20, 28, 38, 40, 77, 78})
 UK_LAT_BOUNDS: tuple[float, float] = (49.0, 61.5)
 UK_LON_BOUNDS: tuple[float, float] = (-9.0, 2.5)
+_MAX_LTE_ECI = (1 << 28) - 1
+_MAX_LTE_TAC = 65_535
+_DEFAULT_GNB_BITS = 22
+
+
+def _find_suspicious_lte_as_nr_warnings(text: str) -> list[str]:
+    """Flag UK `nr` cells whose 28-bit NCI and 16-bit TAC match a 4G LTE anchor ECI."""
+    warnings: list[str] = []
+    gnb_bits_by_plmn: dict[str, int] = {}
+    current_plmn: str | None = None
+
+    for line_no, raw_line in enumerate(text.splitlines(), 1):
+        tokens = _split_line(raw_line)
+        if not tokens:
+            continue
+        kw = tokens[0].lower()
+
+        if kw == "net":
+            args, options = _split_kv(tokens)
+            if len(args) >= 2 and "gnb" in options:
+                try:
+                    bits = int(options["gnb"])
+                    if 22 <= bits <= 32:
+                        gnb_bits_by_plmn[args[1]] = bits
+                except ValueError:
+                    pass
+            current_plmn = None
+            continue
+
+        if kw == "site":
+            args, _ = _split_kv(tokens)
+            current_plmn = args[1] if len(args) >= 2 else None
+            continue
+
+        if not raw_line.startswith("  ") or kw != "nr" or current_plmn not in UK_PLMNS:
+            continue
+
+        args, options = _split_kv(tokens)
+        if any(tok.lower() == "deleted" for tok in args[2:]):
+            continue
+        identity = args[1] if len(args) >= 2 else "-"
+        if identity == "-" or "/" not in identity:
+            continue
+        tac_raw = options.get("tac")
+        if not tac_raw or tac_raw == "-":
+            continue
+        try:
+            gnb_id, sector_id = (int(part) for part in identity.split("/", 1))
+            tac = int(tac_raw)
+        except ValueError:
+            continue
+
+        gnb_bits = gnb_bits_by_plmn.get(current_plmn, _DEFAULT_GNB_BITS)
+        nci = (gnb_id << (NCI_BITS - gnb_bits)) | sector_id
+        if nci <= _MAX_LTE_ECI and tac <= _MAX_LTE_TAC:
+            decoded_enb = nci >> 8
+            decoded_cid = nci & 0xFF
+            warnings.append(
+                f"L{line_no}: suspicious UK NR cell {identity} with 28-bit NCI and "
+                f"16-bit LTE-range tac={tac} (decodes to LTE {decoded_enb}/{decoded_cid}; "
+                "likely 5G NSA anchor ECI logged as NR)"
+            )
+
+    return warnings
 
 
 @dataclass(frozen=True)
@@ -302,6 +367,8 @@ def validate_cdx_file(
                                 warnings.append(
                                     f"L{site.line_no}: unexpected UK NR band n{band} on {cell.identity}"
                                 )
+        if uk_checks:
+            warnings.extend(_find_suspicious_lte_as_nr_warnings(text))
 
     ok = not errors and (not strict_uk or not warnings)
     return FileValidationReport(

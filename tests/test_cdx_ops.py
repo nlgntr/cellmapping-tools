@@ -89,6 +89,51 @@ class TestCollectAndValidate(unittest.TestCase):
             self.assertFalse(r_bad.ok)
             self.assertGreater(r_bad.skipped_lines, 0)
 
+    def test_validate_flags_uk_lte_anchor_eci_as_nr_only(self) -> None:
+        doc = "\n".join(
+            [
+                "celldex 1",
+                "net 23410 gnb=22",
+                "net 23430 gnb=22",
+                "net 26001 gnb=22",
+                'site 23410 51.50686 -0.126709 "Trafalgar Square"',
+                "  nr 9411/6013 tac=14481 pci=338 ch=648768 band=78",
+                "  nr 7517/10701 tac=114481 pci=375 ch=152690 band=28",
+                "  nr - pci=19 ch=648768 band=78 nsa",
+                'site 23430 51.50686 -0.126709 "Westminster"',
+                "  nr 481/768 tac=24521 pci=813 ch=648768 band=78",
+                'site 26001 51.50686 -0.126709 "Non UK"',
+                "  nr 100/1 tac=14481 pci=1 ch=648768 band=78",
+            ]
+        )
+        clean_sa = "\n".join(
+            [
+                "celldex 1",
+                "net 23410 gnb=22",
+                'site 23410 51.50686 -0.126709 "Trafalgar Square"',
+                "  nr 7517/10701 tac=114481 pci=375 ch=152690 band=28",
+                "  nr - pci=19 ch=648768 band=78 nsa",
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_doc = Path(tmpdir) / "nr_tac.cdx"
+            p_clean = Path(tmpdir) / "clean_sa.cdx"
+            p_doc.write_text(doc, encoding="utf-8")
+            p_clean.write_text(clean_sa, encoding="utf-8")
+
+            r_warn = validate_cdx_file(p_doc, strict=True, uk_checks=True, strict_uk=False)
+            self.assertTrue(r_warn.ok)
+            self.assertEqual(len(r_warn.warnings), 2)
+            self.assertTrue(any("9411/6013" in w and "602327/125" in w for w in r_warn.warnings))
+            self.assertTrue(any("481/768" in w and "24521" in w for w in r_warn.warnings))
+
+            r_strict = validate_cdx_file(p_doc, strict=True, uk_checks=True, strict_uk=True)
+            self.assertFalse(r_strict.ok)
+
+            r_clean = validate_cdx_file(p_clean, strict=True, uk_checks=True, strict_uk=True, uk_only=True)
+            self.assertTrue(r_clean.ok)
+            self.assertEqual(r_clean.warnings, ())
+
 
 class TestMergeCdxFiles(unittest.TestCase):
     """Tests for deduplicating, filtering, and sorting merged `.cdx` outputs."""
