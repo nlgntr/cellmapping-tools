@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
-from cellmapping_tools import __version__, cdx_ops, coverage, masts, o2_lookup
+from cellmapping_tools import __version__, azimuths, cdx_ops, coverage, masts, o2_lookup
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -87,6 +87,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cdx_ops.configure_split_parser(split_parser)
     split_parser.set_defaults(handler=cdx_ops.run_split)
+
+    azimuths_parser = subparsers.add_parser(
+        "azimuths",
+        help="Estimate sector azimuths (az=) for confirmed .cdx sites from your own GPS logs.",
+        description=(
+            "Clean-room sector azimuth estimator using RSRP-weighted circular statistics "
+            "and spatial grid deduplication over self-recorded GPS + serving-cell logs "
+            "(CSV/TSV/NTM/gz, JSON/GeoJSON, SQLite)."
+        ),
+    )
+    azimuths.configure_parser(azimuths_parser)
+    azimuths_parser.set_defaults(handler=azimuths.run)
 
     return parser
 

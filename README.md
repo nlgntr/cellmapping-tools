@@ -16,6 +16,7 @@ CLI utilities for UK mobile cell mapping and [btsearch](https://github.com/btsea
 - **`cellmapping-tools masts`** — finds UK physical telecom masts via the VOA Non-Domestic Rating List and OpenStreetMap Overpass, matches nearby confirmed CellDex (`.cdx`) JV co-locations (**Cornerstone / Beacon**, **MBNL**, and **VodafoneThree MOCN**), resolves UK postcodes via Postcodes.io, and generates direct per-operator verification links (CellMapper, OpenStreetMap, Google Maps, Street View, BIDB, and Ofcom Map Your Mobile).
 - **`cellmapping-tools coverage`** — compares EE, O₂, Three, and Vodafone live at any UK postcode or coordinate (zero API keys or `.cdx` required!) using carrier coverage tiles (`coveragetiles.com`), Three's live `rigview` checker/RAN status, Vodafone's ArcGIS outage footprint check, and nearby VOA/OSM physical masts — with optional Ofcom API/JSON and local CellDex (`.cdx`) band analysis, provider rankings, and not-spot/discrepancy flags.
 - **`cellmapping-tools validate`, `split` & `merge`** — batch-validates `.cdx` files/directories (strict `celldex 1` rules plus UK coordinate, PLMN, and commercial LTE/NR band checks), splits combined multi-network exports into `<plmn>/<POSTCODE_AREA>.cdx` files via bulk Postcodes.io lookups, and merges multiple `.cdx` files into deduplicated, deterministically sorted output files (ideal for community dataset CI).
+- **`cellmapping-tools azimuths`** — clean-room sector azimuth (`az=0..359`) estimator for confirmed `.cdx` sites using RSRP-weighted circular statistics and ~11 m spatial grid deduplication over your own GPS-tagged serving-cell logs (CSV/TSV/NTM/gz, JSON/NDJSON/GeoJSON, and read-only SQLite including Tower Collector exports).
 
 ## Installation & Quick Start
 
@@ -272,6 +273,29 @@ cellmapping-tools split combined.cdx --output-dir data/ --confirmed-only --uk-on
 cellmapping-tools merge data/ --output dist/uk-all.cdx
 cellmapping-tools merge data/ --plmn 23410 --output dist/uk-23410-o2.cdx --allow-empty
 ```
+
+## Estimate Sector Azimuths from Own Logs (`azimuths`)
+
+Compute clean-room sector bearings (`az=0..359`) for confirmed `.cdx` sites directly from your own GPS-tagged serving-cell logs (no CellMapper data required):
+
+```bash
+# Preview (dry-run — no files modified)
+cellmapping-tools azimuths data/23410/SW.cdx --logs my-drive-logs/
+
+# Apply in place after strict celldex 1 validation
+cellmapping-tools azimuths data/23410/SW.cdx --logs my-drive-logs/ --in-place
+
+# Tune sample / concentration thresholds or replace existing az= values
+cellmapping-tools azimuths data/23410/SW.cdx --logs my-drive-logs/ \
+  --min-samples 8 --min-concentration 0.55 --overwrite-existing --in-place
+```
+
+Supported self-recorded formats (plain or `.gz` for text/JSON):
+- Delimited text: `.csv`, `.tsv`, `.ntm`, `.txt` (auto-detects `;`, `\t`, or `,`; includes Android Network Survey v2.2+ per-RAT CSVs and headerless NetMonster `.ntm`)
+- Structured JSON: `.json`, `.jsonl`, `.ndjson`, `.geojson` (`FeatureCollection`)
+- Read-only SQLite / GeoPackage: `.db`, `.sqlite`, `.sqlite3`, `.gpkg` (including Tower Collector's 3-table schema and older Android Network Survey GeoPackages)
+
+Only confirmed sites (numeric `lat`/`lon`) are updated; neighbor-cell rows, very close/distant samples (`--min-distance-m 50`, `--max-distance-m 10000`), poor GPS fixes (`--max-gps-accuracy-m 50`), and scattered/omni cells (`--min-concentration 0.45`) are filtered out automatically, and ~11 m spatial grid deduplication prevents stationary dwell time from skewing bearings.
 
 ## Opt-In Reverse Geocoding
 
