@@ -23,12 +23,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from cellmapping_tools import __version__
 from cellmapping_tools.celldex import _split_kv, _split_line, format_coordinate
+from cellmapping_tools.o2_lookup import O2CoverageClient, parse_cell_spec
 
 POSTCODES_IO_BASE = "https://api.postcodes.io/postcodes"
 OVERPASS_API_URL = "https://overpass-api.de/api/interpreter"
@@ -195,6 +196,103 @@ class VoaMastCandidate:
     inferred_plmns: tuple[str, ...]
     google_maps_url: str
     street_view_url: str
+    coord_precision: str = "approx_voa"
+    refined_csr_id: str | None = None
+
+
+_VOA_O2_CSR_RE = re.compile(r"\(\s*(?:(?:site|csr)\s*)?(\d{4,6})\s*\)", re.IGNORECASE)
+
+
+def extract_voa_o2_csr(property_identifier: str) -> str | None:
+    """Extract a 4-6 digit O₂/TEF CSR from a VOA property description, zero-padded to 6 digits.
+
+    Matches parenthesized tokens such as `(21238)`, `(SITE9086)`, or `(CSR 004870)`,
+    and ignores prefixed non-O₂ codes such as `(GLN7466)` or unparenthesized street numbers.
+    """
+    if not property_identifier:
+        return None
+    match = _VOA_O2_CSR_RE.search(property_identifier)
+    if not match:
+        return None
+    num = int(match.group(1))
+    if num <= 0:
+        return None
+    return f"{num:06d}"
+
+
+def refine_voa_candidates_with_o2_csr(
+    candidates: Sequence[VoaMastCandidate],
+    origin_lat: float,
+    origin_lon: float,
+    o2_client: Any | None = None,
+    max_shift_m: float = 1500.0,
+    max_queries: int = 10,
+    delay_s: float = 0.1,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[VoaMastCandidate]:
+    """Refine O₂/Cornerstone VOA postcode centroids using exact O₂ SpatialBuzz CSR lookups.
+
+    Three safety guards prevent false-positive replacements:
+      1. Only candidates inferred as O₂ (`"23410"`) are queried.
+      2. Only candidates with a valid parenthesized 4-6 digit CSR are queried.
+      3. SpatialBuzz coordinates must lie within `max_shift_m` of the VOA centroid.
+    """
+    client = o2_client
+    queries_made = 0
+    refined: list[VoaMastCandidate] = []
+
+    for cand in candidates:
+        if "23410" not in cand.inferred_plmns or queries_made >= max_queries:
+            refined.append(cand)
+            continue
+
+        csr6 = extract_voa_o2_csr(cand.property_identifier)
+        if csr6 is None:
+            refined.append(cand)
+            continue
+
+        if client is None:
+            client = O2CoverageClient()
+        if queries_made > 0 and delay_s > 0:
+            sleep_fn(delay_s)
+        queries_made += 1
+
+        try:
+            res = client.lookup_cell(parse_cell_spec(f"csr:{csr6}"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, RuntimeError, ValueError, OSError):
+            refined.append(cand)
+            continue
+
+        if not res.found or res.lat is None or res.lon is None:
+            refined.append(cand)
+            continue
+
+        shift_m = haversine_m(cand.lat, cand.lon, res.lat, res.lon)
+        if shift_m > max_shift_m:
+            refined.append(cand)
+            continue
+
+        dist = haversine_m(origin_lat, origin_lon, res.lat, res.lon)
+        brg = bearing_deg(origin_lat, origin_lon, res.lat, res.lon)
+        lat_s = format_coordinate(res.lat)
+        lon_s = format_coordinate(res.lon)
+        refined.append(
+            replace(
+                cand,
+                lat=res.lat,
+                lon=res.lon,
+                distance_m=dist,
+                bearing_deg=brg,
+                cardinal=cardinal_direction(brg),
+                google_maps_url=f"https://www.google.com/maps/search/?api=1&query={lat_s},{lon_s}",
+                street_view_url=f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat_s},{lon_s}",
+                coord_precision="exact_o2_csr",
+                refined_csr_id=res.csr_id or csr6,
+            )
+        )
+
+    refined.sort(key=lambda item: (item.distance_m, item.property_identifier))
+    return refined
 
 
 def normalize_uk_plmn(value: str) -> str:
@@ -957,11 +1055,18 @@ def _print_single_location_report(
                     if cand.inferred_plmns
                     else ""
                 )
+                if cand.coord_precision == "exact_o2_csr":
+                    dist_str = f"{f'{cand.distance_m:.0f} m':>7}"
+                    prec_tag = f"exact (O2 CSR {cand.refined_csr_id or '?'})"
+                else:
+                    dist_str = f"{f'~{cand.distance_m:.0f} m':>7}"
+                    prec_tag = "~approx (VOA postcode/road)"
                 print(
-                    f"  {cand.distance_m:6.0f} m {cand.cardinal:<2} | "
+                    f"  {dist_str} {cand.cardinal:<2} | {prec_tag} | "
                     f"{cand.property_identifier}{pc}{ops}"
                 )
-                print(f"             {cand.google_maps_url}")
+                print(f"             Maps: {cand.google_maps_url}")
+                print(f"             Street View: {cand.street_view_url}")
         else:
             print("\nVOA rated telecom mast sites: none found")
 
@@ -1120,6 +1225,11 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="Skip VOA rated UK telecom mast site queries in single-location mode.",
     )
     parser.add_argument(
+        "--no-refine-o2",
+        action="store_true",
+        help="Skip refining O₂/Cornerstone VOA mast pins via O₂ SpatialBuzz CSR lookup.",
+    )
+    parser.add_argument(
         "--strict-operator",
         action="store_true",
         help="When --plmn is set, exclude untagged OSM masts.",
@@ -1212,6 +1322,12 @@ def run(args: argparse.Namespace) -> int:
             return 2
         except (urllib.error.URLError, TimeoutError, OSError):
             voa_candidates = []
+        if voa_candidates and not args.no_refine_o2:
+            voa_candidates = refine_voa_candidates_with_o2_csr(
+                voa_candidates,
+                origin_lat=resolved.lat,
+                origin_lon=resolved.lon,
+            )
 
     osm_candidates: list[OsmMastCandidate] = []
     if not args.no_osm:

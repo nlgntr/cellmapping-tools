@@ -13,16 +13,18 @@ from typing import Any
 
 from cellmapping_tools import cli
 from cellmapping_tools.coverage import (
+    CoverageReport,
     OfcomCoverageClient,
     OfcomOperatorCoverage,
     ProviderCoverageAssessment,
+    _print_coverage_report,
     analyze_cdx_coverage,
     build_neighbourhood_summary,
     evaluate_provider_flags,
     parse_ofcom_response,
     rank_providers,
 )
-from cellmapping_tools.masts import parse_cdx_sites
+from cellmapping_tools.masts import VoaMastCandidate, parse_cdx_sites, resolve_location
 from cellmapping_tools.uk_live_coverage import LiveOperatorCoverage
 
 
@@ -246,6 +248,65 @@ class TestCoverageCli(unittest.TestCase):
         self.assertIn("4G outdoors only: EE", summary)
         self.assertIn("No 5G n78 (3.4 GHz): EE", summary)
         self.assertIn("Active alerts: Vodafone", summary)
+
+    def test_print_coverage_report_labels_voa_precision_and_street_view(self) -> None:
+        resolved = resolve_location("51.501009,-0.141588")
+        report = CoverageReport(
+            location=resolved,
+            radius_m=3000.0,
+            ofcom_source=None,
+            providers=(),
+            osm_masts=(),
+            voa_masts=(
+                VoaMastCandidate(
+                    voa_id=1,
+                    uarn="1",
+                    property_identifier="O2 SITE (21238), BUCKINGHAM GATE",
+                    business_name="O2",
+                    postcode="SW1E 6BS",
+                    lat=51.500500,
+                    lon=-0.141200,
+                    distance_m=63.0,
+                    bearing_deg=155.0,
+                    cardinal="SSE",
+                    inferred_plmns=("23410",),
+                    google_maps_url="https://www.google.com/maps/search/?api=1&query=51.5005,-0.1412",
+                    street_view_url="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=51.5005,-0.1412",
+                    coord_precision="exact_o2_csr",
+                    refined_csr_id="021238",
+                ),
+                VoaMastCandidate(
+                    voa_id=2,
+                    uarn="2",
+                    property_identifier="ORANGE SITE (GLN7466), PALACE STREET",
+                    business_name="EVERYTHING EVERYWHERE",
+                    postcode="SW1E 5HN",
+                    lat=51.498263,
+                    lon=-0.140062,
+                    distance_m=323.0,
+                    bearing_deg=160.0,
+                    cardinal="S",
+                    inferred_plmns=("23430",),
+                    google_maps_url="https://www.google.com/maps/search/?api=1&query=51.498263,-0.140062",
+                    street_view_url="https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=51.498263,-0.140062",
+                ),
+            ),
+            links={},
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            _print_coverage_report(
+                report,
+                show_live=False,
+                show_ofcom=False,
+                show_cdx=False,
+                show_masts=True,
+            )
+        text = buf.getvalue()
+        self.assertIn("exact (O2 CSR 021238)", text)
+        self.assertIn("~approx (VOA postcode/road)", text)
+        self.assertIn("~323 m S", text)
+        self.assertIn("Street View:", text)
 
     def test_cli_coverage_offline_ofcom_json_and_cdx(self) -> None:
         cdx_text = "\n".join(

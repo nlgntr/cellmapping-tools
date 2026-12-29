@@ -15,6 +15,7 @@ CLI utilities for UK mobile cell mapping and [btsearch](https://github.com/btsea
 - **`o2-cell-lookup`** (`cellmapping-tools o2-lookup`) — converts O₂ UK (`23410`) 4G LTE 28-bit ECI, 5G NR 36-bit NCI, and 6-digit O₂/TEF CSR ID (`csr:<id>`) identifiers into SpatialBuzz queries, looks up WGS84 GPS coordinates and CSR site IDs via O₂'s public SpatialBuzz coverage checker, and optionally updates and validates CellDex (`.cdx`) files.
 - **`cellmapping-tools masts`** — finds UK physical telecom masts via the VOA Non-Domestic Rating List and OpenStreetMap Overpass, matches nearby confirmed CellDex (`.cdx`) JV co-locations (**Cornerstone / Beacon**, **MBNL**, and **VodafoneThree MOCN**), resolves UK postcodes via Postcodes.io, and generates direct per-operator verification links (CellMapper, OpenStreetMap, Google Maps, Street View, BIDB, and Ofcom Map Your Mobile).
 - **`cellmapping-tools coverage`** — compares EE, O₂, Three, and Vodafone live at any UK postcode or coordinate (zero API keys or `.cdx` required!) using carrier coverage tiles (`coveragetiles.com`), Three's live `rigview` checker/RAN status, Vodafone's ArcGIS outage footprint check, and nearby VOA/OSM physical masts — with optional Ofcom API/JSON and local CellDex (`.cdx`) band analysis, provider rankings, and not-spot/discrepancy flags.
+- **`cellmapping-tools validate` & `merge`** — batch-validates `.cdx` files/directories (strict `celldex 1` rules plus UK coordinate, PLMN, and commercial LTE/NR band checks) and merges multiple `.cdx` files into deduplicated, deterministically sorted output files (ideal for community dataset CI).
 
 ## Installation & Quick Start
 
@@ -179,6 +180,7 @@ Add `--osm` in batch mode to query Overpass per site, `--strict-operator` to exc
 | `--osm` | off | Enable Overpass queries during `--suggest-for-plmn` batch mode |
 | `--no-osm` | off | Skip OpenStreetMap Overpass queries in single-location mode |
 | `--no-voa` | off | Skip VOA rated UK telecom mast site queries in single-location mode |
+| `--no-refine-o2` | off | Skip refining O₂/Cornerstone VOA mast pins via O₂ SpatialBuzz CSR lookup |
 | `--strict-operator` | off | Exclude untagged OSM/VOA masts when `--plmn` is set |
 | `--limit <n>` | `15` | Maximum number of OSM/VOA/JV candidates to return |
 | `--json` | off | Output results as JSON |
@@ -208,11 +210,16 @@ Coverage report: SW1A 1AA -> 51.50101, -0.141563
 Summary: Strongest predicted indoor 4G + 5G: EE, Vodafone, O2, Three.
 
 Nearby physical masts (33):
-     101 m SE | VOA  O2 SITE (21238) AT ST JAMES COURT HOTEL 41-54, BUCKINGHAM GATE, LONDON [SW1E 6BS] (O2)
-     146 m S  | VOA  O2 (5929), BUCKINGHAM GATE, LONDON [SW1E 6JP] (O2)
-     288 m SE | VOA  O2 SITE (7482) AT THE COLONIES 25, WILFRED STREET, LONDON [SW1E 6PR] (O2)
+     101 m SE | exact (O2 CSR 021238) | O2 SITE (21238) AT ST JAMES COURT HOTEL 41-54, BUCKINGHAM GATE, LONDON [SW1E 6BS] (O2)
+             Maps: https://www.google.com/maps/search/?api=1&query=...
+             Street View: https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=...
+    ~323 m S  | ~approx (VOA postcode/road) | ORANGE SITE (GLN7466) AT THE CASK & GLASS 39-41, PALACE STREET, LONDON [SW1E 5HN] (EE)
+             Maps: https://www.google.com/maps/search/?api=1&query=51.498263,-0.140062
+             Street View: https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=51.498263,-0.140062
      ...
 ```
+
+> **Coordinate accuracy note:** VOA business-rates records carry street addresses/postcodes rather than surveyed pole coordinates, so unrefined VOA pins are marked `~approx (VOA postcode/road)` (often 50–300 m up or down the road from the actual monopole). O₂/Cornerstone VOA sites with a parenthesized 4–6 digit CSR are automatically refined to `exact (O2 CSR <id>)` via O₂ SpatialBuzz (guarded to within `1.5 km` of the VOA centroid); pass `--no-refine-o2` to disable. Every mast also includes a Google **Street View** link to visually confirm the pole.
 
 Additional modes:
 
@@ -235,6 +242,7 @@ OFCOM_API_KEY=... OFCOM_MOBILE_URL="https://api-proxy.ofcom.org.uk/<your-path>/{
 | `--mast-radius-m <m>` | `1000` | Search radius in metres for nearby VOA and OSM physical masts |
 | `--no-live` | off | Skip live carrier coverage tile and status API lookups |
 | `--no-masts` | off | Skip nearby VOA and OSM physical mast lookups |
+| `--no-refine-o2` | off | Skip refining O₂/Cornerstone VOA mast pins via O₂ SpatialBuzz CSR lookup |
 | `--ofcom-api-key <key>` | `$OFCOM_API_KEY` | Ofcom Developer Portal subscription key |
 | `--ofcom-url <tpl>` | `$OFCOM_MOBILE_URL` | Ofcom mobile endpoint URL template with `{postcode}` |
 | `--ofcom-json <path>` | — | Load a saved Ofcom Mobile Coverage API JSON response offline |
@@ -245,6 +253,19 @@ OFCOM_API_KEY=... OFCOM_MOBILE_URL="https://api-proxy.ofcom.org.uk/<your-path>/{
 > **Note:** Ofcom decommissioned its legacy mobile API endpoint on **30 November 2026** in favour of separate 2G and 4G/5G APIs at `https://api.ofcom.org.uk`. Pass `--ofcom-url` (or set `OFCOM_MOBILE_URL`) with the `{postcode}` URL template from your Ofcom Developer Portal subscription.
 
 This tool intentionally does **not** query crowdsourced cell-location databases (OpenCelliD, BeaconDB) and does **not** scrape CellMapper; instead it provides direct verification links for manual pinning.
+
+## Validate & Merge CellDex Datasets (`validate`, `merge`)
+
+Designed for maintaining community `.cdx` repositories (such as `uk-celldex`) via CI:
+
+```bash
+# Validate every .cdx file recursively with strict UK band/coord/PLMN checks
+cellmapping-tools validate --strict-uk --uk-only data/
+
+# Merge and deduplicate into one sorted file (or filter to one operator)
+cellmapping-tools merge data/ --output dist/uk-all.cdx
+cellmapping-tools merge data/ --plmn 23410 --output dist/uk-23410-o2.cdx --allow-empty
+```
 
 ## Opt-In Reverse Geocoding
 

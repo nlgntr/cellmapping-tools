@@ -44,6 +44,7 @@ from cellmapping_tools.masts import (
     haversine_m,
     normalize_uk_postcode,
     parse_cdx_sites,
+    refine_voa_candidates_with_o2_csr,
     resolve_location,
 )
 from cellmapping_tools.uk_live_coverage import LiveOperatorCoverage, LiveUkCoverageClient
@@ -755,25 +756,47 @@ def _print_coverage_report(
     else:
         print()
         if show_live:
-            header = f"  {'#':<2} {'Provider':<9} | {'4G':<24} | {'5G':<24} | Details / Status"
+            headers = ["#", "Provider", "4G", "5G", "Details / Status"]
             if show_ofcom:
-                header += " | Ofcom"
+                headers.append("Ofcom")
             if show_cdx:
-                header += f" | CDX ({report.radius_m:.0f} m)"
-            print(header)
-            print("  " + "-" * (len(header) - 2))
+                headers.append(f"CDX ({report.radius_m:.0f} m)")
+
+            rows: list[list[str]] = []
             for a in report.providers:
-                c4 = (a.live.cov_4g if a.live else None) or "-"
-                c5 = (a.live.cov_5g if a.live else None) or "-"
-                line = (
-                    f"  {a.rank or '-':<2} {a.operator:<9} | {c4:<24} | {c5:<24} | "
-                    f"{_format_live_details(a.live)}"
-                )
+                row = [
+                    str(a.rank or "-"),
+                    a.operator,
+                    (a.live.cov_4g if a.live else None) or "-",
+                    (a.live.cov_5g if a.live else None) or "-",
+                    _format_live_details(a.live),
+                ]
                 if show_ofcom:
-                    line += f" | {_format_ofcom_cell(a.ofcom)}"
+                    row.append(_format_ofcom_cell(a.ofcom))
                 if show_cdx:
-                    line += f" | {_format_infra_cell(a.infra)}"
-                print(line)
+                    row.append(_format_infra_cell(a.infra))
+                rows.append(row)
+
+            widths = [
+                max(len(r[i]) for r in [headers, *rows])
+                for i in range(len(headers))
+            ]
+
+            def _fmt_row(cols: list[str]) -> str:
+                head = f"  {cols[0]:<{widths[0]}}  {cols[1]:<{widths[1]}}"
+                tail_parts: list[str] = []
+                for idx in range(2, len(cols)):
+                    if idx < len(cols) - 1:
+                        tail_parts.append(f"{cols[idx]:<{widths[idx]}}")
+                    else:
+                        tail_parts.append(cols[idx])
+                return head + " | " + " | ".join(tail_parts)
+
+            header_line = _fmt_row(headers)
+            print(header_line)
+            print("  " + "-" * (len(header_line) - 2))
+            for a, row in zip(report.providers, rows, strict=True):
+                print(_fmt_row(row))
                 for flag in a.flags:
                     print(f"     ! {flag}")
         else:
@@ -791,7 +814,7 @@ def _print_coverage_report(
             print(f"\nSummary: {report.summary}")
 
     if show_masts:
-        combined: list[tuple[float, str, str, str]] = []
+        combined: list[tuple[float, str, str, str, list[str]]] = []
         for vm in report.voa_masts:
             pc = f" [{vm.postcode}]" if vm.postcode else ""
             ops = (
@@ -799,12 +822,19 @@ def _print_coverage_report(
                 if vm.inferred_plmns
                 else ""
             )
+            if vm.coord_precision == "exact_o2_csr":
+                dist_str = f"{f'{vm.distance_m:.0f} m':>7}"
+                prec_tag = f"exact (O2 CSR {vm.refined_csr_id or '?'})"
+            else:
+                dist_str = f"{f'~{vm.distance_m:.0f} m':>7}"
+                prec_tag = "~approx (VOA postcode/road)"
             combined.append(
                 (
                     vm.distance_m,
+                    dist_str,
                     vm.cardinal,
-                    f"VOA  {vm.property_identifier}{pc}{ops}",
-                    vm.google_maps_url,
+                    f"{prec_tag} | {vm.property_identifier}{pc}{ops}",
+                    [f"Maps: {vm.google_maps_url}", f"Street View: {vm.street_view_url}"],
                 )
             )
         for om in report.osm_masts:
@@ -812,17 +842,19 @@ def _print_coverage_report(
             combined.append(
                 (
                     om.distance_m,
+                    f"{f'{om.distance_m:.0f} m':>7}",
                     om.cardinal,
-                    f"OSM  {om.osm_type}/{om.osm_id} ({om.operator or 'untagged'}){ref}",
-                    om.osm_url,
+                    f"OSM (exact pin) | {om.osm_type}/{om.osm_id} ({om.operator or 'untagged'}){ref}",
+                    [f"OSM: {om.osm_url}", f"Street View: {om.street_view_url}"],
                 )
             )
         combined.sort(key=lambda row: row[0])
         if combined:
             print(f"\nNearby physical masts ({len(combined)}):")
-            for dist, card, desc, url in combined:
-                print(f"  {dist:6.0f} m {card:<2} | {desc}")
-                print(f"             {url}")
+            for _, dist_str, card, desc, extra_urls in combined:
+                print(f"  {dist_str} {card:<2} | {desc}")
+                for u in extra_urls:
+                    print(f"             {u}")
         else:
             print("\nNearby physical masts: none found within radius")
 
@@ -864,6 +896,11 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--no-masts",
         action="store_true",
         help="Skip nearby VOA and OSM physical mast lookups.",
+    )
+    parser.add_argument(
+        "--no-refine-o2",
+        action="store_true",
+        help="Skip refining O₂/Cornerstone VOA mast pins via O₂ SpatialBuzz CSR lookup.",
     )
     parser.add_argument(
         "--ofcom-api-key",
@@ -1005,6 +1042,12 @@ def run(args: argparse.Namespace) -> int:
             )
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             voa_masts = []
+        if voa_masts and not args.no_refine_o2:
+            voa_masts = refine_voa_candidates_with_o2_csr(
+                voa_masts,
+                origin_lat=resolved.lat,
+                origin_lon=resolved.lon,
+            )
         try:
             osm_masts = OverpassMastClient().search_around(
                 resolved.lat,

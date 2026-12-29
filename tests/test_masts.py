@@ -14,10 +14,13 @@ from cellmapping_tools import cli
 from cellmapping_tools.masts import (
     OverpassMastClient,
     PostcodesIoClient,
+    VoaMastCandidate,
     VoaMastClient,
+    _print_single_location_report,
     bearing_deg,
     build_verification_links,
     cardinal_direction,
+    extract_voa_o2_csr,
     find_nearby_cdx_sites,
     haversine_m,
     infer_plmns_from_osm_tags,
@@ -27,8 +30,10 @@ from cellmapping_tools.masts import (
     normalize_uk_postcode,
     parse_cdx_sites,
     parse_lat_lon,
+    refine_voa_candidates_with_o2_csr,
     resolve_location,
 )
+from cellmapping_tools.o2_lookup import LookupResult, ParsedCell
 
 
 class TestGeoAndIdentifiers(unittest.TestCase):
@@ -225,6 +230,149 @@ class TestOverpassClientAndTags(unittest.TestCase):
             51.501009, -0.141588, radius_m=1000.0, plmn="23410", include_untagged=False
         )
         self.assertEqual([c.voa_id for c in o2_only], [1])
+
+    def test_extract_voa_o2_csr(self) -> None:
+        self.assertEqual(extract_voa_o2_csr("O2 SITE (21238), BUCKINGHAM GATE"), "021238")
+        self.assertEqual(extract_voa_o2_csr("MM02 (SITE9086) ROOF"), "009086")
+        self.assertEqual(extract_voa_o2_csr("CORNERSTONE (CSR 4870)"), "004870")
+        self.assertEqual(extract_voa_o2_csr("O2 (5929), LONDON"), "005929")
+        self.assertIsNone(extract_voa_o2_csr("ORANGE SITE (GLN7466)"))
+        self.assertIsNone(extract_voa_o2_csr("SITE AT 41-54 ROAD"))
+        self.assertIsNone(extract_voa_o2_csr("O2 SITE (0000)"))
+
+    def test_refine_voa_candidates_with_o2_csr_and_guards(self) -> None:
+        queried: list[str] = []
+
+        class FakeO2Client:
+            def lookup_cell(self, parsed: ParsedCell) -> LookupResult:
+                queried.append(parsed.hex_query)
+                if parsed.hex_query == "021238":
+                    return LookupResult(
+                        spec=parsed.spec,
+                        rat=parsed.rat,
+                        full_id=parsed.full_id,
+                        hex_query=parsed.hex_query,
+                        found=True,
+                        lat=51.500500,
+                        lon=-0.141200,
+                        csr_id="021238",
+                    )
+                if parsed.hex_query == "005929":
+                    # Far-away false positive (>1500 m) must be rejected.
+                    return LookupResult(
+                        spec=parsed.spec,
+                        rat=parsed.rat,
+                        full_id=parsed.full_id,
+                        hex_query=parsed.hex_query,
+                        found=True,
+                        lat=52.000000,
+                        lon=-1.000000,
+                        csr_id="005929",
+                    )
+                raise TimeoutError("simulated timeout")
+
+        cands = [
+            VoaMastCandidate(
+                voa_id=1,
+                uarn="1",
+                property_identifier="O2 SITE (21238), BUCKINGHAM GATE",
+                business_name="O2",
+                postcode="SW1E 6BS",
+                lat=51.500176,
+                lon=-0.140991,
+                distance_m=101.0,
+                bearing_deg=140.0,
+                cardinal="SE",
+                inferred_plmns=("23410",),
+                google_maps_url="https://maps.example/1",
+                street_view_url="https://sv.example/1",
+            ),
+            VoaMastCandidate(
+                voa_id=2,
+                uarn="2",
+                property_identifier="O2 (5929), FAR FALSE POSITIVE",
+                business_name="O2",
+                postcode="SW1E 6JP",
+                lat=51.499741,
+                lon=-0.142095,
+                distance_m=146.0,
+                bearing_deg=190.0,
+                cardinal="S",
+                inferred_plmns=("23410",),
+                google_maps_url="https://maps.example/2",
+                street_view_url="https://sv.example/2",
+            ),
+            VoaMastCandidate(
+                voa_id=3,
+                uarn="3",
+                property_identifier="VODAFONE SITE (12345), PALACE ST",
+                business_name="VODAFONE",
+                postcode="SW1E 5HN",
+                lat=51.498263,
+                lon=-0.140062,
+                distance_m=320.0,
+                bearing_deg=170.0,
+                cardinal="S",
+                inferred_plmns=("23415",),
+                google_maps_url="https://maps.example/3",
+                street_view_url="https://sv.example/3",
+            ),
+            VoaMastCandidate(
+                voa_id=4,
+                uarn="4",
+                property_identifier="O2 SITE (9999), TIMEOUT TEST",
+                business_name="O2",
+                postcode="SW1E 6PR",
+                lat=51.498840,
+                lon=-0.139295,
+                distance_m=288.0,
+                bearing_deg=150.0,
+                cardinal="SE",
+                inferred_plmns=("23410",),
+                google_maps_url="https://maps.example/4",
+                street_view_url="https://sv.example/4",
+            ),
+        ]
+
+        refined = refine_voa_candidates_with_o2_csr(
+            cands,
+            origin_lat=51.501009,
+            origin_lon=-0.141588,
+            o2_client=FakeO2Client(),
+            max_shift_m=1500.0,
+            delay_s=0.0,
+        )
+        # Non-O2 Vodafone site must never be queried on O2 SpatialBuzz.
+        self.assertEqual(queried, ["021238", "005929", "009999"])
+        by_id = {c.voa_id: c for c in refined}
+        self.assertEqual(by_id[1].coord_precision, "exact_o2_csr")
+        self.assertEqual(by_id[1].refined_csr_id, "021238")
+        self.assertAlmostEqual(by_id[1].lat, 51.500500, places=6)
+        self.assertIn("51.5005", by_id[1].street_view_url)
+        self.assertEqual(by_id[2].coord_precision, "approx_voa")
+        self.assertEqual(by_id[3].coord_precision, "approx_voa")
+        self.assertEqual(by_id[4].coord_precision, "approx_voa")
+
+        # Verify honest precision labels and Street View URLs appear in text report.
+        resolved = resolve_location("51.501009,-0.141588")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            _print_single_location_report(
+                resolved=resolved,
+                radius_m=1000.0,
+                plmn=None,
+                cdx_provided=False,
+                cdx_matches=[],
+                voa_candidates=refined,
+                voa_skipped=False,
+                osm_candidates=[],
+                osm_skipped=True,
+                links=build_verification_links(resolved.lat, resolved.lon),
+            )
+        text = buf.getvalue()
+        self.assertIn("exact (O2 CSR 021238)", text)
+        self.assertIn("~approx (VOA postcode/road)", text)
+        self.assertIn("Street View:", text)
 
     def test_overpass_dedup_way_center_and_filtering(self) -> None:
         def fake_fetch(query: str) -> dict[str, Any]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
-from cellmapping_tools import __version__, coverage, masts, o2_lookup
+from cellmapping_tools import __version__, cdx_ops, coverage, masts, o2_lookup
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,6 +53,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     coverage.configure_parser(coverage_parser)
     coverage_parser.set_defaults(handler=coverage.run)
+
+    validate_parser = subparsers.add_parser(
+        "validate",
+        help="Validate CellDex (.cdx) files against celldex 1 and UK sanity checks.",
+        description=(
+            "Validate one or more CellDex (.cdx) files or directories for structural "
+            "correctness, UK coordinate bounds, commercial bands, and PLMNs."
+        ),
+    )
+    cdx_ops.configure_validate_parser(validate_parser)
+    validate_parser.set_defaults(handler=cdx_ops.run_validate)
+
+    merge_parser = subparsers.add_parser(
+        "merge",
+        help="Merge and deduplicate CellDex (.cdx) files into a sorted output file.",
+        description=(
+            "Merge multiple CellDex (.cdx) files or directories into a deduplicated, "
+            "deterministically sorted, validated celldex 1 output file."
+        ),
+    )
+    cdx_ops.configure_merge_parser(merge_parser)
+    merge_parser.set_defaults(handler=cdx_ops.run_merge)
 
     return parser
 
