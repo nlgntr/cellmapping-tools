@@ -15,7 +15,7 @@ CLI utilities for UK mobile cell mapping and [btsearch](https://github.com/btsea
 - **`o2-cell-lookup`** (`cellmapping-tools o2-lookup`) — converts O₂ UK (`23410`) 4G LTE 28-bit ECI, 5G NR 36-bit NCI, and 6-digit O₂/TEF CSR ID (`csr:<id>`) identifiers into SpatialBuzz queries, looks up WGS84 GPS coordinates and CSR site IDs via O₂'s public SpatialBuzz coverage checker, and optionally updates and validates CellDex (`.cdx`) files.
 - **`cellmapping-tools masts`** — finds UK physical telecom masts via the VOA Non-Domestic Rating List and OpenStreetMap Overpass, matches nearby confirmed CellDex (`.cdx`) JV co-locations (**Cornerstone / Beacon**, **MBNL**, and **VodafoneThree MOCN**), resolves UK postcodes via Postcodes.io, and generates direct per-operator verification links (CellMapper, OpenStreetMap, Google Maps, Street View, BIDB, and Ofcom Map Your Mobile).
 - **`cellmapping-tools coverage`** — compares EE, O₂, Three, and Vodafone live at any UK postcode or coordinate (zero API keys or `.cdx` required!) using carrier coverage tiles (`coveragetiles.com`), Three's live `rigview` checker/RAN status, Vodafone's ArcGIS outage footprint check, and nearby VOA/OSM physical masts — with optional Ofcom API/JSON and local CellDex (`.cdx`) band analysis, provider rankings, and not-spot/discrepancy flags.
-- **`cellmapping-tools validate` & `merge`** — batch-validates `.cdx` files/directories (strict `celldex 1` rules plus UK coordinate, PLMN, and commercial LTE/NR band checks) and merges multiple `.cdx` files into deduplicated, deterministically sorted output files (ideal for community dataset CI).
+- **`cellmapping-tools validate`, `split` & `merge`** — batch-validates `.cdx` files/directories (strict `celldex 1` rules plus UK coordinate, PLMN, and commercial LTE/NR band checks), splits combined multi-network exports into `<plmn>/<POSTCODE_AREA>.cdx` files via bulk Postcodes.io lookups, and merges multiple `.cdx` files into deduplicated, deterministically sorted output files (ideal for community dataset CI).
 
 ## Installation & Quick Start
 
@@ -254,13 +254,19 @@ OFCOM_API_KEY=... OFCOM_MOBILE_URL="https://api-proxy.ofcom.org.uk/<your-path>/{
 
 This tool intentionally does **not** query crowdsourced cell-location databases (OpenCelliD, BeaconDB) and does **not** scrape CellMapper; instead it provides direct verification links for manual pinning.
 
-## Validate & Merge CellDex Datasets (`validate`, `merge`)
+## Validate, Split & Merge CellDex Datasets (`validate`, `split`, `merge`)
 
 Designed for maintaining community `.cdx` repositories (such as `uk-celldex`) via CI:
 
 ```bash
 # Validate every .cdx file recursively with strict UK band/coord/PLMN checks
 cellmapping-tools validate --strict-uk --uk-only data/
+
+# Preview splitting a combined btsearch .cdx export into data/<plmn>/<AREA>.cdx
+cellmapping-tools split combined.cdx --output-dir data/ --confirmed-only --uk-only --dry-run
+
+# Write/merge split files while omitting specific postcode areas for privacy
+cellmapping-tools split combined.cdx --output-dir data/ --confirmed-only --uk-only --exclude-areas AB,IV
 
 # Merge and deduplicate into one sorted file (or filter to one operator)
 cellmapping-tools merge data/ --output dist/uk-all.cdx

@@ -8,11 +8,15 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
 from cellmapping_tools import cli
 from cellmapping_tools.cdx_ops import (
+    PostcodesIoBulkAreaClient,
     collect_cdx_files,
+    extract_postcode_area,
     merge_cdx_files,
+    split_cdx_files,
     validate_cdx_file,
 )
 
@@ -187,6 +191,161 @@ class TestCliValidateAndMerge(unittest.TestCase):
             mdata = json.loads(mbuf.getvalue())
             self.assertEqual(mdata["site_count"], 1)
             self.assertTrue(dst.exists())
+
+
+class TestSplitCdxFiles(unittest.TestCase):
+    """Tests for postcode-area extraction, bulk Postcodes.io batching, and `split`."""
+
+    def test_extract_postcode_area(self) -> None:
+        self.assertEqual(extract_postcode_area("SW1A 2DX"), "SW")
+        self.assertEqual(extract_postcode_area("E1 6AN"), "E")
+        self.assertEqual(extract_postcode_area("m1 1ae"), "M")
+        self.assertEqual(extract_postcode_area("BT1 5GS"), "BT")
+        self.assertIsNone(extract_postcode_area(""))
+        self.assertIsNone(extract_postcode_area(None))
+        self.assertIsNone(extract_postcode_area("12345"))
+
+    def test_bulk_client_dedups_and_batches_at_100(self) -> None:
+        batch_sizes: list[int] = []
+
+        def fake_post(url: str, body: dict[str, Any]) -> dict[str, Any]:
+            geos = body["geolocations"]
+            batch_sizes.append(len(geos))
+            results = []
+            for idx, _ in enumerate(geos):
+                if idx == 0:
+                    results.append({"result": [{"postcode": "SW1A 1AA"}]})
+                else:
+                    results.append({"result": None})
+            return {"result": results}
+
+        coords = [(51.5000 + i * 0.001, -0.1000) for i in range(105)]
+        # Add duplicate coordinate that collapses into the same round(..., 4) bucket.
+        coords.append((51.50001, -0.10001))
+
+        client = PostcodesIoBulkAreaClient(fetch_fn=fake_post)
+        mapped = client.lookup_areas(coords)
+        self.assertEqual(batch_sizes, [100, 5])
+        self.assertEqual(mapped[(51.5, -0.1)], "SW")
+        self.assertEqual(mapped[(51.501, -0.1)], "UNKNOWN")
+
+    def test_split_filters_dry_run_idempotent_merge_and_offline_mode(self) -> None:
+        combined = "\n".join(
+            [
+                "celldex 1",
+                "net 23410 gnb=22",
+                "net 23415 gnb=22",
+                "net 23430 gnb=22",
+                "net 23433 gnb=22",
+                "net 26001 gnb=22",
+                'site 23410 51.50686 -0.126709 "Trafalgar Square"',
+                "  lte 542131/110 ch=6400 band=20",
+                'site 23415 51.5155 -0.0922 "City Site"',
+                "  lte 12345/1 ch=1617 band=3",
+                'site 23430 51.5010 -0.1416 "Westminster EE"',
+                "  lte 22222/1 ch=1617 band=3",
+                'site 23433 51.5020 -0.1420 "Westminster EE Legacy"',
+                "  lte 33333/1 ch=1617 band=3",
+                "site 23410 - -",
+                "  lte 99999/1 ch=6400",
+                'site 26001 48.8566 2.3522 "Outside UK"',
+                "  lte 44444/1 ch=1617 band=3",
+            ]
+        )
+
+        class FakeAreaClient:
+            def __init__(self) -> None:
+                self.called = False
+
+            def lookup_areas(self, coords: Any) -> dict[tuple[float, float], str]:
+                self.called = True
+                return {
+                    (51.5069, -0.1267): "SW",
+                    (51.5155, -0.0922): "EC",
+                    (51.501, -0.1416): "SW",
+                    (51.502, -0.142): "SW",
+                }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "combined.cdx"
+            src.write_text(combined, encoding="utf-8")
+            out_dir = root / "data"
+
+            # Dry run creates no files while reporting accurate counts.
+            fake = FakeAreaClient()
+            dry = split_cdx_files(
+                [src],
+                out_dir,
+                confirmed_only=True,
+                uk_only=True,
+                dry_run=True,
+                area_client=fake,  # type: ignore[arg-type]
+            )
+            self.assertTrue(fake.called)
+            self.assertFalse((out_dir / "23410" / "SW.cdx").exists())
+            self.assertEqual(dry.skipped_unconfirmed, 1)
+            self.assertEqual(dry.skipped_non_uk, 1)
+            self.assertEqual(
+                [(b.plmn_folder, b.area, b.incoming_sites) for b in dry.buckets],
+                [("23410", "SW", 1), ("23415", "EC", 1), ("23430", "SW", 2)],
+            )
+
+            # Real write + exclude EC area.
+            res = split_cdx_files(
+                [src],
+                out_dir,
+                confirmed_only=True,
+                uk_only=True,
+                exclude_areas={"EC"},
+                area_client=fake,  # type: ignore[arg-type]
+            )
+            self.assertEqual(res.skipped_area_filter, 1)
+            self.assertTrue((out_dir / "23410" / "SW.cdx").exists())
+            self.assertFalse((out_dir / "23415" / "EC.cdx").exists())
+            self.assertTrue((out_dir / "23430" / "SW.cdx").exists())
+            # 23430 and legacy 23433 are grouped into data/23430/SW.cdx.
+            ee_text = (out_dir / "23430" / "SW.cdx").read_text(encoding="utf-8")
+            self.assertIn("site 23430 ", ee_text)
+            self.assertIn("site 23433 ", ee_text)
+
+            # Idempotent re-run merges without duplicating cells.
+            rerun = split_cdx_files(
+                [src],
+                out_dir,
+                confirmed_only=True,
+                uk_only=True,
+                include_areas={"SW"},
+                area_client=fake,  # type: ignore[arg-type]
+            )
+            o2_bucket = [b for b in rerun.buckets if b.plmn_folder == "23410"][0]
+            self.assertTrue(o2_bucket.merged_with_existing)
+            self.assertEqual(o2_bucket.final_site_count, 1)
+            self.assertEqual(o2_bucket.final_cell_count, 1)
+
+            # Offline --by-plmn-only mode never invokes area_client.
+            never = FakeAreaClient()
+            off_dir = root / "offline"
+            jbuf = io.StringIO()
+            with redirect_stdout(jbuf):
+                code = cli.main(
+                    [
+                        "split",
+                        str(src),
+                        "--output-dir",
+                        str(off_dir),
+                        "--by-plmn-only",
+                        "--confirmed-only",
+                        "--uk-only",
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertFalse(never.called)
+            payload = json.loads(jbuf.getvalue())
+            self.assertTrue(payload["dry_run"])
+            self.assertEqual(len(payload["buckets"]), 3)
 
 
 if __name__ == "__main__":

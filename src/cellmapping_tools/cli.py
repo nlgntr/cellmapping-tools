@@ -76,6 +76,18 @@ def build_parser() -> argparse.ArgumentParser:
     cdx_ops.configure_merge_parser(merge_parser)
     merge_parser.set_defaults(handler=cdx_ops.run_merge)
 
+    split_parser = subparsers.add_parser(
+        "split",
+        help="Split combined CellDex (.cdx) files by operator PLMN and UK postcode area.",
+        description=(
+            "Partition combined multi-network CellDex (.cdx) files into "
+            "<output-dir>/<plmn>/<POSTCODE_AREA>.cdx files using bulk Postcodes.io "
+            "reverse geocoding, idempotently merging with existing files."
+        ),
+    )
+    cdx_ops.configure_split_parser(split_parser)
+    split_parser.set_defaults(handler=cdx_ops.run_split)
+
     return parser
 
 

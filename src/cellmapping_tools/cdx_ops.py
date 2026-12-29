@@ -1,22 +1,32 @@
-"""Batch validation and merging helpers for CellDex (`.cdx`) dataset repositories.
+"""Batch validation, splitting, and merging helpers for CellDex (`.cdx`) dataset repos.
 
-Provides two CLI subcommands (zero runtime dependencies, stdlib only):
+Provides three CLI subcommands (zero runtime dependencies, stdlib only):
   - `validate`: checks structural `celldex 1` validity plus optional UK sanity checks
     (UK bounding box, commercial LTE/NR band whitelists, and UK PLMNs).
   - `merge`: merges multiple `.cdx` files into a deduplicated, deterministically sorted
     `celldex 1` file (optionally filtered to a single operator PLMN), validating the
     rendered output before writing.
+  - `split`: partitions combined multi-network `.cdx` files into
+    `<output-dir>/<plmn>/<POSTCODE_AREA>.cdx` files via bulk Postcodes.io reverse
+    geocoding (or offline `--by-plmn-only`), idempotently merging with existing files.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
-from collections.abc import Sequence
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
+from cellmapping_tools import __version__
 from cellmapping_tools.celldex import (
     _split_kv,
     _split_line,
@@ -25,10 +35,15 @@ from cellmapping_tools.celldex import (
     validate_celldex,
 )
 from cellmapping_tools.masts import (
+    POSTCODES_IO_BASE,
     infer_uk_lte_band,
     normalize_uk_plmn,
     parse_cdx_sites,
 )
+
+USER_AGENT = f"cellmapping-tools/{__version__} (https://github.com/nlgntr/cellmapping-tools)"
+_POSTCODE_AREA_RE = re.compile(r"^\s*([A-Z]{1,2})\d", re.IGNORECASE)
+_BULK_GEOCODE_BATCH_SIZE = 100
 
 UK_PLMNS: frozenset[str] = frozenset({"23410", "23415", "23420", "23430", "23433"})
 UK_COMMERCIAL_LTE_BANDS: frozenset[int] = frozenset({1, 3, 7, 8, 20, 28, 32, 38, 40, 42, 43})
@@ -63,6 +78,138 @@ class MergeStats:
     cell_count: int
     duplicate_cells_dropped: int
     skipped_lines: int
+
+
+@dataclass(frozen=True)
+class SplitBucketSummary:
+    """Summary for one `<plmn>/<AREA>.cdx` bucket produced by `split_cdx_files`."""
+
+    output_path: str
+    plmn_folder: str
+    area: str
+    incoming_sites: int
+    incoming_cells: int
+    merged_with_existing: bool
+    final_site_count: int | None
+    final_cell_count: int | None
+
+
+@dataclass(frozen=True)
+class SplitStats:
+    """Summary counters produced when splitting `.cdx` files by operator and area."""
+
+    input_files: tuple[str, ...]
+    output_dir: str
+    dry_run: bool
+    buckets: tuple[SplitBucketSummary, ...]
+    total_sites_written: int
+    skipped_unconfirmed: int
+    skipped_non_uk: int
+    skipped_area_filter: int
+
+
+def extract_postcode_area(postcode_or_outcode: str | None) -> str | None:
+    """Extract the 1-2 letter UK postcode area prefix (e.g. `SW1A 2DX` -> `SW`)."""
+    if not postcode_or_outcode or not isinstance(postcode_or_outcode, str):
+        return None
+    match = _POSTCODE_AREA_RE.match(postcode_or_outcode.strip())
+    if not match:
+        return None
+    return match.group(1).upper()
+
+
+class PostcodesIoBulkAreaClient:
+    """Bulk reverse-geocoder using Postcodes.io (100 coords/POST, free, no API key)."""
+
+    def __init__(
+        self,
+        endpoint: str = POSTCODES_IO_BASE,
+        timeout_s: float = 20.0,
+        user_agent: str = USER_AGENT,
+        fetch_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.endpoint = endpoint.rstrip("/")
+        self.timeout_s = timeout_s
+        self.user_agent = user_agent
+        self._sleep_fn = sleep_fn
+        self._fetch_fn = fetch_fn or self._default_post_json
+
+    def _default_post_json(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+        """POST JSON to Postcodes.io with bounded retries on transient errors."""
+        raw_body = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=raw_body,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": self.user_agent,
+            },
+            method="POST",
+        )
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                last_err = err
+                if err.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    self._sleep_fn(1.0 * (attempt + 1))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError) as err:
+                last_err = err
+                if attempt < 2:
+                    self._sleep_fn(1.0 * (attempt + 1))
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
+
+    def lookup_areas(self, coords: Sequence[tuple[float, float]]) -> dict[tuple[float, float], str]:
+        """Map `(round(lat, 4), round(lon, 4))` keys to UK postcode areas (`UNKNOWN` on miss)."""
+        unique_keys: list[tuple[float, float]] = []
+        seen: set[tuple[float, float]] = set()
+        for lat, lon in coords:
+            key = (round(lat, 4), round(lon, 4))
+            if key not in seen:
+                seen.add(key)
+                unique_keys.append(key)
+
+        result_map: dict[tuple[float, float], str] = {}
+        for start in range(0, len(unique_keys), _BULK_GEOCODE_BATCH_SIZE):
+            batch = unique_keys[start : start + _BULK_GEOCODE_BATCH_SIZE]
+            payload = {
+                "geolocations": [
+                    {
+                        "longitude": lon,
+                        "latitude": lat,
+                        "radius": 2000,
+                        "limit": 1,
+                        "widesearch": True,
+                    }
+                    for lat, lon in batch
+                ]
+            }
+            response = self._fetch_fn(self.endpoint, payload)
+            entries = response.get("result")
+            if not isinstance(entries, list):
+                for key in batch:
+                    result_map[key] = "UNKNOWN"
+                continue
+            for idx, key in enumerate(batch):
+                area: str | None = None
+                if idx < len(entries) and isinstance(entries[idx], dict):
+                    matches = entries[idx].get("result")
+                    if isinstance(matches, list) and matches and isinstance(matches[0], dict):
+                        first = matches[0]
+                        area = extract_postcode_area(
+                            first.get("postcode") or first.get("outcode")
+                        )
+                result_map[key] = area or "UNKNOWN"
+        return result_map
 
 
 def collect_cdx_files(paths: Sequence[Path]) -> list[Path]:
@@ -448,6 +595,251 @@ def merge_cdx_files(
     )
 
 
+def _parse_area_list(raw: str | None) -> set[str] | None:
+    """Parse a comma-separated list of UK postcode area prefixes."""
+    if not raw or not raw.strip():
+        return None
+    areas = {part.strip().upper() for part in raw.split(",") if part.strip()}
+    return areas or None
+
+
+@dataclass(frozen=True)
+class _RawSiteRecord:
+    """Raw parsed site record retained verbatim during splitting."""
+
+    plmn: str
+    lat: float | None
+    lon: float | None
+    header_line: str
+    cell_lines: tuple[str, ...]
+
+
+def split_cdx_files(
+    inputs: Sequence[Path],
+    output_dir: Path,
+    plmn_filter: str | None = None,
+    confirmed_only: bool = False,
+    uk_only: bool = False,
+    include_areas: set[str] | None = None,
+    exclude_areas: set[str] | None = None,
+    by_plmn_only: bool = False,
+    dry_run: bool = False,
+    area_client: PostcodesIoBulkAreaClient | None = None,
+) -> SplitStats:
+    """Split combined `.cdx` files into `<output_dir>/<plmn>/<AREA>.cdx` files."""
+    files = collect_cdx_files(inputs)
+    if not files:
+        raise ValueError("No .cdx input files found")
+
+    allowed_plmns = _parse_plmn_filter(plmn_filter)
+    inc_upper = {a.upper() for a in include_areas} if include_areas else None
+    exc_upper = {a.upper() for a in exclude_areas} if exclude_areas else None
+
+    net_lines: dict[str, str] = {}
+    net_gnb: dict[str, str] = {}
+    raw_sites: list[_RawSiteRecord] = []
+    skipped_unconfirmed = 0
+    skipped_non_uk = 0
+
+    for path in files:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        validate_celldex("\n".join(lines))
+
+        idx = 0
+        total = len(lines)
+        while idx < total:
+            raw_line = lines[idx]
+            tokens = _split_line(raw_line)
+            if not tokens:
+                idx += 1
+                continue
+            kw = tokens[0].lower()
+
+            if kw == "celldex":
+                idx += 1
+                continue
+
+            if kw == "net":
+                args, options = _split_kv(tokens)
+                if len(args) >= 2:
+                    plmn = args[1]
+                    gnb = options.get("gnb")
+                    if gnb is not None and gnb != "-":
+                        existing_gnb = net_gnb.get(plmn)
+                        if existing_gnb is not None and existing_gnb != gnb:
+                            raise ValueError(
+                                f"Conflicting gnb={existing_gnb} vs gnb={gnb} for PLMN {plmn} in {path}"
+                            )
+                        net_gnb[plmn] = gnb
+                    existing_net = net_lines.get(plmn)
+                    candidate_net = raw_line.strip()
+                    if existing_net is None or len(candidate_net) > len(existing_net):
+                        net_lines[plmn] = candidate_net
+                idx += 1
+                continue
+
+            if kw != "site":
+                idx += 1
+                continue
+
+            idx += 1
+            child_lines: list[str] = []
+            while idx < total and lines[idx].startswith("  ") and lines[idx].strip():
+                child_lines.append(lines[idx])
+                idx += 1
+
+            args, _ = _split_kv(tokens)
+            if len(args) < 4:
+                continue
+            plmn = args[1]
+            if plmn == "-" or (allowed_plmns is not None and plmn not in allowed_plmns):
+                continue
+
+            lat_raw, lon_raw = args[2], args[3]
+            lat: float | None = None
+            lon: float | None = None
+            if lat_raw != "-" and lon_raw != "-":
+                try:
+                    lat = float(lat_raw)
+                    lon = float(lon_raw)
+                except ValueError:
+                    lat = None
+                    lon = None
+
+            active_cells: list[str] = []
+            for cl in child_lines:
+                norm = _normalize_cell_line(cl)
+                if norm is not None:
+                    active_cells.append(norm[2])
+            if not active_cells:
+                continue
+
+            if lat is None or lon is None:
+                if confirmed_only:
+                    skipped_unconfirmed += 1
+                    continue
+                if uk_only and plmn not in UK_PLMNS:
+                    skipped_non_uk += 1
+                    continue
+            elif uk_only:
+                in_uk = (
+                    plmn in UK_PLMNS
+                    and UK_LAT_BOUNDS[0] <= lat <= UK_LAT_BOUNDS[1]
+                    and UK_LON_BOUNDS[0] <= lon <= UK_LON_BOUNDS[1]
+                )
+                if not in_uk:
+                    skipped_non_uk += 1
+                    continue
+
+            raw_sites.append(
+                _RawSiteRecord(
+                    plmn=plmn,
+                    lat=lat,
+                    lon=lon,
+                    header_line=raw_line.strip(),
+                    cell_lines=tuple(active_cells),
+                )
+            )
+
+    area_map: dict[tuple[float, float], str] = {}
+    if not by_plmn_only:
+        confirmed_coords = [
+            (s.lat, s.lon)
+            for s in raw_sites
+            if s.lat is not None and s.lon is not None
+        ]
+        if confirmed_coords:
+            client = area_client or PostcodesIoBulkAreaClient()
+            area_map = client.lookup_areas(confirmed_coords)
+
+    buckets: dict[tuple[str, str], list[_RawSiteRecord]] = {}
+    skipped_area_filter = 0
+    for site in raw_sites:
+        if site.lat is None or site.lon is None:
+            area = "unconfirmed"
+        elif by_plmn_only:
+            area = "all"
+        else:
+            coord_key = (round(site.lat, 4), round(site.lon, 4))
+            area = area_map.get(coord_key, "UNKNOWN")
+
+        area_up = area.upper()
+        if inc_upper is not None and area_up not in inc_upper:
+            skipped_area_filter += 1
+            continue
+        if exc_upper is not None and area_up in exc_upper:
+            skipped_area_filter += 1
+            continue
+
+        plmn_folder = "23430" if site.plmn == "23433" else site.plmn
+        buckets.setdefault((plmn_folder, area), []).append(site)
+
+    summaries: list[SplitBucketSummary] = []
+    total_sites_written = 0
+
+    for plmn_folder, area in sorted(buckets):
+        site_list = buckets[(plmn_folder, area)]
+        target = output_dir / plmn_folder / f"{area}.cdx"
+        incoming_sites = len(site_list)
+        incoming_cells = sum(len(s.cell_lines) for s in site_list)
+        existed = target.exists()
+
+        if dry_run:
+            summaries.append(
+                SplitBucketSummary(
+                    output_path=str(target),
+                    plmn_folder=plmn_folder,
+                    area=area,
+                    incoming_sites=incoming_sites,
+                    incoming_cells=incoming_cells,
+                    merged_with_existing=existed,
+                    final_site_count=None,
+                    final_cell_count=None,
+                )
+            )
+            continue
+
+        bucket_plmns = sorted({s.plmn for s in site_list})
+        chunk_lines = ["celldex 1"]
+        for p in bucket_plmns:
+            if p in net_lines:
+                chunk_lines.append(net_lines[p])
+        for s in site_list:
+            chunk_lines.append(s.header_line)
+            chunk_lines.extend(s.cell_lines)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir) / "bucket.cdx"
+            tmp_path.write_text("\n".join(chunk_lines) + "\n", encoding="utf-8")
+            merge_inputs = [target, tmp_path] if existed else [tmp_path]
+            mstats = merge_cdx_files(merge_inputs, target)
+
+        total_sites_written += mstats.site_count
+        summaries.append(
+            SplitBucketSummary(
+                output_path=str(target),
+                plmn_folder=plmn_folder,
+                area=area,
+                incoming_sites=incoming_sites,
+                incoming_cells=incoming_cells,
+                merged_with_existing=existed,
+                final_site_count=mstats.site_count,
+                final_cell_count=mstats.cell_count,
+            )
+        )
+
+    return SplitStats(
+        input_files=tuple(str(f) for f in files),
+        output_dir=str(output_dir),
+        dry_run=dry_run,
+        buckets=tuple(summaries),
+        total_sites_written=total_sites_written,
+        skipped_unconfirmed=skipped_unconfirmed,
+        skipped_non_uk=skipped_non_uk,
+        skipped_area_filter=skipped_area_filter,
+    )
+
+
 def configure_validate_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Attach `validate` subcommand arguments to an existing ArgumentParser."""
     parser.add_argument(
@@ -577,5 +969,106 @@ def run_merge(args: argparse.Namespace) -> int:
         f"nets={stats.net_count} sites={stats.site_count} cells={stats.cell_count} "
         f"(dropped {stats.duplicate_cells_dropped} duplicate cell(s), "
         f"skipped={stats.skipped_lines})"
+    )
+    return 0
+
+
+def configure_split_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Attach `split` subcommand arguments to an existing ArgumentParser."""
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        type=Path,
+        help="One or more combined .cdx files or directories to split.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        type=Path,
+        help="Root output directory for <plmn>/<AREA>.cdx files (e.g. uk-celldex/data).",
+    )
+    parser.add_argument(
+        "--plmn",
+        default=None,
+        help="Optional operator filter (e.g. o2/23410, vodafone/23415, three/23420, ee/23430).",
+    )
+    parser.add_argument(
+        "--confirmed-only",
+        action="store_true",
+        help="Skip unconfirmed coordinate-less (- -) sites.",
+    )
+    parser.add_argument(
+        "--uk-only",
+        action="store_true",
+        help="Skip non-UK PLMNs and coordinates outside UK bounds.",
+    )
+    parser.add_argument(
+        "--include-areas",
+        default=None,
+        help="Comma-separated UK postcode areas to keep (e.g. SW,EC,WC).",
+    )
+    parser.add_argument(
+        "--exclude-areas",
+        default=None,
+        help="Comma-separated UK postcode areas to omit for privacy.",
+    )
+    parser.add_argument(
+        "--by-plmn-only",
+        action="store_true",
+        help="Offline mode: split by operator only (<plmn>/all.cdx) without Postcodes.io.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview buckets and counts without writing any files.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output split summary as JSON.",
+    )
+    return parser
+
+
+def run_split(args: argparse.Namespace) -> int:
+    """Execute the `split` subcommand."""
+    try:
+        stats = split_cdx_files(
+            inputs=args.inputs,
+            output_dir=args.output_dir,
+            plmn_filter=args.plmn,
+            confirmed_only=bool(args.confirmed_only),
+            uk_only=bool(args.uk_only),
+            include_areas=_parse_area_list(args.include_areas),
+            exclude_areas=_parse_area_list(args.exclude_areas),
+            by_plmn_only=bool(args.by_plmn_only),
+            dry_run=bool(args.dry_run),
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(asdict(stats), indent=2))
+        return 0
+
+    mode = "DRY RUN — would write" if stats.dry_run else "Wrote"
+    print(f"{mode} {len(stats.buckets)} bucket(s) under {stats.output_dir}:")
+    for b in stats.buckets:
+        action = "merge" if b.merged_with_existing else "create"
+        if stats.dry_run:
+            print(
+                f"  [{action:<6}] {b.output_path} | "
+                f"incoming={b.incoming_sites} sites ({b.incoming_cells} cells)"
+            )
+        else:
+            print(
+                f"  [{action:<6}] {b.output_path} | "
+                f"incoming={b.incoming_sites} -> final={b.final_site_count} sites "
+                f"({b.final_cell_count} cells)"
+            )
+    print(
+        f"\nSkipped: unconfirmed={stats.skipped_unconfirmed}, "
+        f"non_uk={stats.skipped_non_uk}, area_filter={stats.skipped_area_filter}"
     )
     return 0
