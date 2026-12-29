@@ -12,7 +12,9 @@ CLI utilities for UK mobile cell mapping and [btsearch](https://github.com/btsea
 
 ## Tools Included
 
-- **`o2-cell-lookup`** (`cellmapping-tools o2-lookup`) — converts O₂ UK (`23410`) 4G LTE 28-bit ECI and 5G NR 36-bit NCI identifiers into `cell:<HEX>` queries, looks up WGS84 GPS coordinates and O₂/CTIL CSR site IDs via O₂'s public SpatialBuzz coverage checker, and optionally updates and validates CellDex (`.cdx`) files.
+- **`o2-cell-lookup`** (`cellmapping-tools o2-lookup`) — converts O₂ UK (`23410`) 4G LTE 28-bit ECI, 5G NR 36-bit NCI, and 6-digit O₂/TEF CSR ID (`csr:<id>`) identifiers into SpatialBuzz queries, looks up WGS84 GPS coordinates and CSR site IDs via O₂'s public SpatialBuzz coverage checker, and optionally updates and validates CellDex (`.cdx`) files.
+- **`cellmapping-tools masts`** — finds UK physical telecom masts via OpenStreetMap Overpass, matches nearby confirmed CellDex (`.cdx`) JV co-locations (**Cornerstone / Beacon**, **MBNL**, and **VodafoneThree MOCN**), resolves UK postcodes via Postcodes.io, and generates manual verification deep links (CellMapper, OpenStreetMap, Google Maps, Street View, BIDB, and Ofcom Map Your Mobile).
+- **`cellmapping-tools coverage`** — compares EE, O₂, Three, and Vodafone at a UK postcode or coordinate by combining optional Ofcom Mobile Coverage API predictions (live via `Ocp-Apim-Subscription-Key` or offline via `--ofcom-json`) with local CellDex (`.cdx`) mapped mast/band analysis and optional OSM physical masts, flagging potential not-spots, over-predictions, and low-band-only capacity limits.
 
 ## Installation & Quick Start
 
@@ -36,6 +38,14 @@ pip install cellmapping-tools
 uv tool install git+https://github.com/nlgntr/cellmapping-tools
 ```
 
+To run directly from a local checkout before a new PyPI release is published:
+
+```bash
+uv run cellmapping-tools --help
+# or without syncing a project environment:
+uvx --from . cellmapping-tools --help
+```
+
 ## Supported Cell Formats
 
 `o2-cell-lookup` accepts one or more cell specifications in any mix of formats:
@@ -47,6 +57,7 @@ uv tool install git+https://github.com/nlgntr/cellmapping-tools
 | `<node>/<CID>` | `542131/110` | Auto-infers NR when `CID > 255`, otherwise LTE (override with `--rat`) |
 | Decimal full ID | `138785646` | Full decimal ECI or NCI |
 | Hex (`0x` or `cell:`) | `0x845B36E`, `cell:00845b36e` | Leading zeros stripped and uppercased automatically |
+| O₂/TEF CSR (`csr:`) | `csr:4870`, `csr:004870`, `csr:CSR004870` | Zero-padded to 6 digits (note: distinct from Vodafone `VF` site IDs) |
 
 ## Usage
 
@@ -56,12 +67,14 @@ Both `o2-cell-lookup <args>` and `cellmapping-tools o2-lookup <args>` accept the
 
 ```bash
 o2-cell-lookup lte:542131/110
+o2-cell-lookup csr:4870
 ```
 
 Example output (formatted with a ready-to-paste `celldex 1` site line):
 
 ```text
 lte:542131/110     | cell:845B36E   | CSR=004870 | 51.50686, -0.126709 | site 23410 51.50686 -0.126709
+csr:4870           | 004870         | CSR=004870 | 51.50686, -0.126709 | site 23410 51.50686 -0.126709
 ```
 
 ### Offline hex conversion
@@ -140,6 +153,70 @@ During `--update-cdx`:
 | `--json` | off | Output results (or `--update-cdx` stats) as JSON |
 | `--version` | — | Show the installed version and exit |
 
+## Physical Mast Finder & JV Co-Locations (`masts`)
+
+Use `cellmapping-tools masts` to locate physical telecom structures and cross-reference confirmed CellDex sites across UK sharing joint ventures (**Cornerstone / Beacon** for O₂↔Vodafone, **MBNL** for Three↔EE, and **VodafoneThree MOCN** for Vodafone↔Three):
+
+```bash
+# Find OSM physical masts and verification links near a UK postcode
+cellmapping-tools masts "SW1A 1AA" --plmn vodafone
+
+# Cross-reference nearby confirmed CellDex sites and JV co-locations offline
+cellmapping-tools masts "51.50686,-0.126709" --plmn 23415 --cdx cells.cdx --no-osm
+
+# Batch read-only JV co-location suggestions for confirmed Vodafone sites in a .cdx file
+cellmapping-tools masts --cdx cells.cdx --suggest-for-plmn 23415 --radius-m 200
+```
+
+Add `--osm` in batch mode to query Overpass per site, `--strict-operator` to exclude untagged OSM masts when `--plmn` is set, and `--json` for structured output.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--radius-m <m>` | `500` | Search radius in metres |
+| `--plmn <op>` | — | Filter by operator (`o2`/`23410`, `vodafone`/`23415`, `three`/`23420`, `ee`/`23430`) |
+| `--cdx <path>` | — | Local CellDex (`.cdx`) file for nearby confirmed site & JV matching |
+| `--suggest-for-plmn <op>` | — | Batch mode with `--cdx`: suggest JV/OSM matches for confirmed sites of this PLMN (read-only) |
+| `--osm` | off | Enable Overpass queries during `--suggest-for-plmn` batch mode |
+| `--no-osm` | off | Skip OpenStreetMap Overpass queries in single-location mode |
+| `--strict-operator` | off | Exclude untagged OSM masts when `--plmn` is set |
+| `--limit <n>` | `15` | Maximum number of OSM/JV candidates to return |
+| `--json` | off | Output results as JSON |
+
+## Coverage Accuracy Companion (`coverage`)
+
+Use `cellmapping-tools coverage` to compare EE, O₂, Three, and Vodafone at a postcode or coordinate:
+
+```bash
+# Quick postcode-only neighbourhood scan with nearby OSM masts and verification links
+cellmapping-tools coverage "SW1A 1AA" --include-osm-masts --osm-radius-m 1000
+
+# Local CellDex infrastructure + band analysis (offline for coordinates)
+cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx
+
+# Compare saved Ofcom JSON predictions against local CellDex mapped masts
+cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx --ofcom-json ofcom-response.json
+
+# Query live Ofcom Mobile Coverage API (requires Developer Portal subscription key)
+OFCOM_API_KEY=... OFCOM_MOBILE_URL="https://api-proxy.ofcom.org.uk/<your-path>/{postcode}" \
+  cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx --include-osm-masts
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--cdx <path>` | — | Local CellDex (`.cdx`) file for nearby mast and band analysis |
+| `--radius-m <m>` | `3000` | CellDex infrastructure analysis radius in metres |
+| `--ofcom-api-key <key>` | `$OFCOM_API_KEY` | Ofcom Developer Portal subscription key |
+| `--ofcom-url <tpl>` | `$OFCOM_MOBILE_URL` | Ofcom mobile endpoint URL template with `{postcode}` |
+| `--ofcom-json <path>` | — | Load a saved Ofcom Mobile Coverage API JSON response offline |
+| `--uprn <id>` | — | Optional UPRN selector when the Ofcom response contains multiple premises |
+| `--include-osm-masts` | off | Also query OpenStreetMap Overpass for nearby physical masts |
+| `--osm-radius-m <m>` | `500` | Overpass search radius in metres for `--include-osm-masts` |
+| `--json` | off | Output the coverage report as JSON |
+
+> **Note:** Ofcom decommissioned its legacy mobile API endpoint on **30 November 2026** in favour of separate 2G and 4G/5G APIs at `https://api.ofcom.org.uk`. Pass `--ofcom-url` (or set `OFCOM_MOBILE_URL`) with the `{postcode}` URL template from your Ofcom Developer Portal subscription.
+
+This tool intentionally does **not** query crowdsourced cell-location databases (OpenCelliD, BeaconDB) and does **not** scrape CellMapper; instead it provides direct verification links for manual pinning.
+
 ## Opt-In Reverse Geocoding
 
 Passing `--reverse-geocode` queries the public OpenStreetMap Nominatim endpoint (`https://nominatim.openstreetmap.org/reverse`) for UK-wide street or landmark names:
@@ -166,11 +243,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ## Attribution
 
 - The CellDex (`.cdx`) file format was designed and documented by **[btsearch](https://github.com/btsearch/android)** ([`btsearch/btsearch`](https://github.com/btsearch/btsearch)). This package implements an independent Python validator for the format.
-- Optional reverse-geocoded labels returned by `--reverse-geocode` use [OpenStreetMap](https://www.openstreetmap.org/copyright) data via Nominatim (© OpenStreetMap contributors, licensed under the [Open Database License (ODbL)](https://opendatacommons.org/licenses/odbl/)).
+- Optional reverse-geocoded labels returned by `--reverse-geocode` and physical mast data from `masts` / `--include-osm-masts` use [OpenStreetMap](https://www.openstreetmap.org/copyright) data via Nominatim and Overpass (© OpenStreetMap contributors, licensed under the [Open Database License (ODbL)](https://opendatacommons.org/licenses/odbl/)).
+- UK postcode resolution uses [Postcodes.io](https://postcodes.io/) (contains Royal Mail, ONS, and OS data © Crown copyright, Open Government Licence).
+- Optional coverage predictions in `coverage` use [Ofcom Connected Nations](https://api.ofcom.org.uk/) data (Open Government Licence v3.0).
 
 ## Disclaimer
 
-This is an unofficial community tool with no affiliation to Telefónica UK / O₂, VMO2, or OpenStreetMap. It queries publicly accessible endpoints for individual cell lookup and CellDex maintenance — please keep request delays respectful.
+This is an unofficial community tool with no affiliation to Telefónica UK / O₂, VMO2, Vodafone, Three, EE, Ofcom, Postcodes.io, CellMapper, or OpenStreetMap. It queries publicly accessible endpoints for cell lookup, mast discovery, coverage comparison, and CellDex maintenance — please keep request delays respectful.
 
 ## License
 

@@ -50,8 +50,36 @@ class TestParseCellSpec(unittest.TestCase):
         self.assertEqual(parse_cell_spec("cell:00845b36e").hex_query, "cell:845B36E")
         self.assertEqual(parse_cell_spec("138785646").hex_query, "cell:845B36E")
 
+    def test_parses_o2_csr_specs(self) -> None:
+        short = parse_cell_spec("csr:4870")
+        self.assertEqual(short.rat, "CSR")
+        self.assertEqual(short.full_id, 4870)
+        self.assertEqual(short.hex_query, "004870")
+
+        padded = parse_cell_spec("csr:004870")
+        self.assertEqual(padded.rat, "CSR")
+        self.assertEqual(padded.full_id, 4870)
+        self.assertEqual(padded.hex_query, "004870")
+
+        prefixed = parse_cell_spec("CSR:CSR037115")
+        self.assertEqual(prefixed.rat, "CSR")
+        self.assertEqual(prefixed.full_id, 37115)
+        self.assertEqual(prefixed.hex_query, "037115")
+
     def test_rejects_invalid_specs(self) -> None:
-        for bad in ("", "0", "0xZZZ", "lte:542131/256", "gsm:1/2", "not-a-cell"):
+        for bad in (
+            "",
+            "0",
+            "0xZZZ",
+            "lte:542131/256",
+            "gsm:1/2",
+            "not-a-cell",
+            "csr:",
+            "csr:0",
+            "csr:000000",
+            "csr:1234567",
+            "csr:abc",
+        ):
             with self.assertRaises(ValueError):
                 parse_cell_spec(bad)
 
@@ -70,6 +98,35 @@ class TestSpatialBuzzSigningAndParsing(unittest.TestCase):
         self.assertTrue(url.endswith("?id=00000000-0000-0000-0000-000000000000"))
         sig_part = url.split(":::", 1)[1].split("?", 1)[0]
         self.assertRegex(sig_part, r"^[0-9A-F]{8}$")
+
+    def test_csr_url_signing_and_response_parsing(self) -> None:
+        csr = parse_cell_spec("csr:4870")
+        url = build_signed_geocode_url(
+            csr.hex_query,
+            token="TESTTOKEN",
+            session_id="00000000-0000-0000-0000-000000000000",
+        )
+        self.assertIn("/address/004870/customer/", url)
+        parsed = parse_geocode_response(
+            csr,
+            {
+                "not_found": "False",
+                "lon": -0.126709,
+                "lat": 51.50686,
+                "result_count": 1,
+                "search_results": [
+                    {
+                        "counter": 1,
+                        "id": "004870",
+                        "point": {"lon": -0.126709, "lat": 51.50686},
+                    }
+                ],
+            },
+        )
+        self.assertTrue(parsed.found)
+        self.assertEqual(parsed.rat, "CSR")
+        self.assertEqual(parsed.csr_id, "004870")
+        self.assertAlmostEqual(parsed.lat, 51.50686, places=6)
 
     def test_parse_found_and_not_found_responses(self) -> None:
         cell = parse_cell_spec("lte:542131/110")
@@ -418,6 +475,23 @@ class TestCliEntryPoints(unittest.TestCase):
             code = cli.main(["o2-lookup", "--no-query", "542131/110"])
         self.assertEqual(code, 0)
         self.assertIn("cell:845B36E", buf.getvalue())
+
+    def test_o2_lookup_csr_no_query_text_and_json(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = o2_lookup.main(["--no-query", "csr:4870"])
+        self.assertEqual(code, 0)
+        self.assertIn("004870", buf.getvalue())
+        self.assertIn("rat=CSR", buf.getvalue())
+
+        jbuf = io.StringIO()
+        with redirect_stdout(jbuf):
+            code = o2_lookup.main(["--no-query", "--json", "csr:4870"])
+        self.assertEqual(code, 0)
+        payload = json.loads(jbuf.getvalue())
+        self.assertEqual(payload[0]["rat"], "CSR")
+        self.assertEqual(payload[0]["full_id"], 4870)
+        self.assertEqual(payload[0]["hex_query"], "004870")
 
     def test_invalid_cell_spec_returns_exit_code_2(self) -> None:
         err = io.StringIO()

@@ -2,8 +2,9 @@
 
 Queries O₂ UK's public SpatialBuzz coverage checker geocode endpoint using
 `cell:<HEX>` (uppercase hex without leading zeros for full 28-bit LTE ECI or
-36-bit NR NCI) and returns exact WGS84 coordinates, the O₂/CTIL CSR site ID,
-and an optional OpenStreetMap Nominatim label when `--reverse-geocode` is set.
+36-bit NR NCI) or bare 6-digit zero-padded O₂/TEF CSR IDs (`csr:<id>` -> `004870`),
+and returns exact WGS84 coordinates, the O₂/CTIL CSR site ID, and an optional
+OpenStreetMap Nominatim label when `--reverse-geocode` is set.
 """
 
 from __future__ import annotations
@@ -48,12 +49,12 @@ _SITE_HEADER_RE = re.compile(r"^site\s+(\S+)(?:\s+(\S+)\s+(\S+)(?:\s+(.*))?)?$")
 
 @dataclass(frozen=True)
 class ParsedCell:
-    """Normalized O₂ UK cell identifier ready for coverage-checker lookup."""
+    """Normalized O₂ UK cell or CSR identifier ready for coverage-checker lookup."""
 
     spec: str
-    rat: str  # "LTE", "NR", or "RAW"
+    rat: str  # "LTE", "NR", "CSR", or "RAW"
     full_id: int
-    hex_query: str  # e.g. "cell:845B36E"
+    hex_query: str  # e.g. "cell:845B36E" or "004870"
 
 
 @dataclass(frozen=True)
@@ -127,7 +128,7 @@ def parse_cell_spec(
     rat: str = "auto",
     gnb_bits: int = DEFAULT_GNB_BITS,
 ) -> ParsedCell:
-    """Parse an O₂ cell specification into a full 28-bit/36-bit integer and `cell:<HEX>`.
+    """Parse an O₂ cell or CSR specification into an identifier and SpatialBuzz query.
 
     Supported formats:
       - `lte:<enbid>/<clid>` (28-bit ECI)
@@ -135,6 +136,11 @@ def parse_cell_spec(
       - `<node>/<clid>`      (`auto` infers `NR` if `clid > 255` else `LTE`)
       - `<decimal_full_id>`  (e.g. `138785646`)
       - `0x<hex>` or `cell:<hex>` (leading zeros stripped, uppercased)
+      - `csr:<id>` (e.g. `csr:4870`, `csr:004870`, `csr:CSR004870` -> 6-digit O₂/TEF CSR)
+
+    Note:
+        O₂/TEF CSR IDs are a separate namespace from Vodafone `VF` site IDs and
+        should not be assumed to match Vodafone site numbers.
     """
     raw = spec.strip()
     if not raw:
@@ -174,6 +180,23 @@ def parse_cell_spec(
             rat="RAW" if rat_norm == "AUTO" else rat_norm,
             full_id=full_id,
             hex_query=f"cell:{full_id:X}",
+        )
+
+    if lower.startswith("csr:"):
+        csr_part = raw[4:].strip()
+        if csr_part.lower().startswith("csr"):
+            csr_part = csr_part[3:].strip()
+        if not re.fullmatch(r"\d{1,6}", csr_part):
+            raise ValueError(f"Invalid CSR specification: {spec!r}")
+        csr_num = int(csr_part)
+        if csr_num <= 0:
+            raise ValueError(f"Invalid CSR specification: {spec!r}")
+        csr_query = f"{csr_num:06d}"
+        return ParsedCell(
+            spec=raw,
+            rat="CSR",
+            full_id=csr_num,
+            hex_query=csr_query,
         )
 
     # Optional explicit prefix: "lte:542131/110" or "nr:9903/10702"
@@ -637,7 +660,10 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "cells",
         nargs="*",
-        help="Cell specs: e.g. lte:542131/110, nr:9903/10702, 138785646, or 0x845B36E.",
+        help=(
+            "Cell or CSR specs: e.g. lte:542131/110, nr:9903/10702, 138785646, "
+            "0x845B36E, csr:4870, or csr:004870."
+        ),
     )
     parser.add_argument(
         "--rat",
@@ -703,7 +729,10 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     """Build the standalone `o2-cell-lookup` argument parser."""
     parser = argparse.ArgumentParser(
         prog=prog,
-        description="Convert O₂ UK cell IDs to hex and look up GPS coordinates via O₂ coverage checker.",
+        description=(
+            "Convert O₂ UK cell IDs to hex (or zero-padded csr:<id> queries) "
+            "and look up GPS coordinates via O₂ coverage checker."
+        ),
     )
     parser.add_argument(
         "--version",
