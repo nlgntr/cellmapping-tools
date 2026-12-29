@@ -14,6 +14,7 @@ from cellmapping_tools import cli
 from cellmapping_tools.masts import (
     OverpassMastClient,
     PostcodesIoClient,
+    VoaMastClient,
     bearing_deg,
     build_verification_links,
     cardinal_direction,
@@ -177,6 +178,53 @@ class TestOverpassClientAndTags(unittest.TestCase):
         self.assertEqual(infer_plmns_from_osm_tags({"operator": "MBNL"}), ("23420", "23430"))
         self.assertEqual(infer_plmns_from_osm_tags({"operator": "Vodafone Ltd"}), ("23415",))
         self.assertEqual(infer_plmns_from_osm_tags({"operator": "EE"}), ("23430",))
+        self.assertEqual(infer_plmns_from_osm_tags({"name": "MM02 (SITE9086)"}), ("23410",))
+        self.assertEqual(infer_plmns_from_osm_tags({"name": "CELLNET SITE"}), ("23410",))
+
+    def test_voa_client_filters_distance_and_operator(self) -> None:
+        def fake_fetch(url: str) -> dict[str, Any]:
+            self.assertIn("ne_lat=", url)
+            return {
+                "data": [
+                    {
+                        "id": 1,
+                        "uarn": "100",
+                        "property identifier": "O2 SITE (21238), BUCKINGHAM GATE, LONDON",
+                        "business name": "O2",
+                        "postcode": "SW1E 6BS",
+                        "lat": "51.500176",
+                        "lng": "-0.140991",
+                    },
+                    {
+                        "id": 2,
+                        "uarn": "200",
+                        "property identifier": "ORANGE SITE (GLN7466), PALACE STREET, LONDON",
+                        "business name": "EVERYTHING EVERYWHERE",
+                        "postcode": "SW1E 5HN",
+                        "lat": "51.498263",
+                        "lng": "-0.140062",
+                    },
+                    {
+                        "id": 3,
+                        "uarn": "300",
+                        "property identifier": "FAR MAST",
+                        "business name": "O2",
+                        "postcode": "SW1A 9ZZ",
+                        "lat": "51.550000",
+                        "lng": "-0.141000",
+                    },
+                ]
+            }
+
+        client = VoaMastClient(fetch_fn=fake_fetch)
+        all_hits = client.search_around(51.501009, -0.141588, radius_m=1000.0)
+        self.assertEqual([c.voa_id for c in all_hits], [1, 2])
+        self.assertEqual(all_hits[0].inferred_plmns, ("23410",))
+
+        o2_only = client.search_around(
+            51.501009, -0.141588, radius_m=1000.0, plmn="23410", include_untagged=False
+        )
+        self.assertEqual([c.voa_id for c in o2_only], [1])
 
     def test_overpass_dedup_way_center_and_filtering(self) -> None:
         def fake_fetch(query: str) -> dict[str, Any]:
@@ -242,10 +290,18 @@ class TestVerificationLinksAndCli(unittest.TestCase):
         self.assertEqual(links["bidb"], "https://bidb.uk/")
         self.assertIn("ofcom.org.uk", links["ofcom_map"])
 
+        # Without a PLMN, emits all four per-operator CellMapper deep links.
+        multi = build_verification_links(51.50686, -0.126709)
+        self.assertNotIn("cellmapper", multi)
+        self.assertIn("MNC=30", multi["cellmapper_ee"])
+        self.assertIn("MNC=10", multi["cellmapper_o2"])
+        self.assertIn("MNC=20", multi["cellmapper_three"])
+        self.assertIn("MNC=15", multi["cellmapper_vodafone"])
+
     def test_cli_masts_coords_no_osm_text_and_json(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            code = cli.main(["masts", "51.50686,-0.126709", "--plmn", "vf", "--no-osm"])
+            code = cli.main(["masts", "51.50686,-0.126709", "--plmn", "vf", "--no-osm", "--no-voa"])
         self.assertEqual(code, 0)
         out = buf.getvalue()
         self.assertIn("Vodafone (23415)", out)
@@ -254,11 +310,14 @@ class TestVerificationLinksAndCli(unittest.TestCase):
 
         jbuf = io.StringIO()
         with redirect_stdout(jbuf):
-            code = cli.main(["masts", "51.50686,-0.126709", "--plmn", "vf", "--no-osm", "--json"])
+            code = cli.main(
+                ["masts", "51.50686,-0.126709", "--plmn", "vf", "--no-osm", "--no-voa", "--json"]
+            )
         self.assertEqual(code, 0)
         payload = json.loads(jbuf.getvalue())
         self.assertEqual(payload["plmn"], "23415")
         self.assertEqual(payload["osm_candidates"], [])
+        self.assertEqual(payload["voa_candidates"], [])
 
     def test_cli_masts_requires_location_or_batch_flags(self) -> None:
         err = io.StringIO()

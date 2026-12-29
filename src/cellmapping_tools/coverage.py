@@ -1,11 +1,16 @@
-"""Coverage accuracy companion comparing Ofcom predictions with local CellDex data.
+"""Coverage accuracy companion comparing live UK carrier coverage, Ofcom, and CellDex.
 
-Compares EE, O2, Three, and Vodafone at any UK postcode or coordinate using:
+Compares EE, O₂, Three, and Vodafone at any UK postcode or coordinate using:
+  - Live public carrier coverage tiles and status APIs (default ON, zero API keys):
+      * EE (`23430`): 2G, 4G (all + B20/B3/B7), 5G (all + n78/n1)
+      * O₂ (`23410`): 2G, 4G, 5G
+      * Three (`23420`): 4G, 5G + live `rigview` grades and RAN issue status
+      * Vodafone (`23415`): 2G, 4G, 5G + ArcGIS outage footprint check
+  - Nearby physical masts from VOA Non-Domestic Rating List and OpenStreetMap Overpass.
   - Optional Ofcom Mobile Coverage API predictions (live via `Ocp-Apim-Subscription-Key`
     and configurable URL template, or offline via `--ofcom-json`).
   - Optional local CellDex (`.cdx`) mapped mast & band infrastructure analysis.
-  - Optional nearby OpenStreetMap Overpass physical masts.
-  - Discrepancy / not-spot flags and manual verification deep links.
+  - Discrepancy / not-spot flags and per-operator CellMapper verification links.
 """
 
 from __future__ import annotations
@@ -19,17 +24,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from cellmapping_tools import __version__
 from cellmapping_tools.celldex import format_coordinate
 from cellmapping_tools.masts import (
+    UK_PLMN_TO_OPERATOR,
     CdxSite,
     OsmMastCandidate,
     OverpassMastClient,
     ResolvedLocation,
+    VoaMastCandidate,
+    VoaMastClient,
     bearing_deg,
     build_verification_links,
     cardinal_direction,
@@ -38,6 +46,7 @@ from cellmapping_tools.masts import (
     parse_cdx_sites,
     resolve_location,
 )
+from cellmapping_tools.uk_live_coverage import LiveOperatorCoverage, LiveUkCoverageClient
 
 DEFAULT_OFCOM_URL_TEMPLATE = "https://api-proxy.ofcom.org.uk/mobile/coverage/{postcode}"
 USER_AGENT = f"cellmapping-tools/{__version__} (https://github.com/nlgntr/cellmapping-tools)"
@@ -138,12 +147,14 @@ class NetworkInfraSummary:
 
 @dataclass(frozen=True)
 class ProviderCoverageAssessment:
-    """Combined Ofcom + local CellDex view and discrepancy flags for one operator."""
+    """Combined live, Ofcom, and local CellDex assessment for one operator."""
 
     operator: str
     ofcom: OfcomOperatorCoverage | None
     infra: NetworkInfraSummary | None
     flags: tuple[str, ...]
+    live: LiveOperatorCoverage | None = None
+    rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +167,9 @@ class CoverageReport:
     providers: tuple[ProviderCoverageAssessment, ...]
     osm_masts: tuple[OsmMastCandidate, ...]
     links: dict[str, str]
+    voa_masts: tuple[VoaMastCandidate, ...] = ()
+    summary: str = ""
+    live_sources: tuple[str, ...] = ()
 
 
 def _normalize_operator_name(raw: Any) -> str | None:
@@ -252,7 +266,15 @@ def _parse_structured_rows(rows: list[dict[str, Any]]) -> dict[str, OfcomOperato
         d_5g = _as_int_score(data.get("data5g"))
 
         headline_candidates = [s for s in (d_in, d_out, d_4g, v_in, v_out) if s is not None]
-        primary = d_in if d_in is not None else (d_out if d_out is not None else (headline_candidates[0] if headline_candidates else None))
+        primary = (
+            d_in
+            if d_in is not None
+            else (
+                d_out
+                if d_out is not None
+                else (headline_candidates[0] if headline_candidates else None)
+            )
+        )
         out[op] = OfcomOperatorCoverage(
             operator=op,
             schema="structured",
@@ -437,9 +459,7 @@ def analyze_cdx_coverage(
     for op in UK_OPERATORS:
         plmns = OPERATOR_PLMNS[op]
         op_sites = [
-            s
-            for s in sites
-            if s.plmn in plmns and s.lat is not None and s.lon is not None
+            s for s in sites if s.plmn in plmns and s.lat is not None and s.lon is not None
         ]
 
         nearest_site: CdxSite | None = None
@@ -494,9 +514,22 @@ def analyze_cdx_coverage(
 def evaluate_provider_flags(
     ofcom: OfcomOperatorCoverage | None,
     infra: NetworkInfraSummary | None,
+    live: LiveOperatorCoverage | None = None,
 ) -> tuple[str, ...]:
-    """Identify coverage discrepancies, not-spots, and capacity warnings."""
+    """Identify coverage discrepancies, not-spots, outages, and capacity warnings."""
     flags: list[str] = []
+
+    if live is not None:
+        if live.live_status:
+            st_l = live.live_status.lower()
+            if "active outage" in st_l or "ran issue:" in st_l:
+                flags.append(f"Live network alert: {live.live_status}")
+        if live.cov_4g == "Good outdoors" and live.score_4g == 2:
+            flags.append("4G predicted outdoors only (indoor signal may be weak)")
+        elif live.cov_4g in ("Limited", "None"):
+            flags.append(f"4G coverage is {live.cov_4g.lower()} (not-spot)")
+        if any("no n78 (3.4 GHz)" in d for d in live.band_details):
+            flags.append("No high-capacity 5G n78 (3.4 GHz) predicted")
 
     if ofcom is not None and ofcom.score_median is not None:
         if ofcom.score_median <= 1:
@@ -504,9 +537,8 @@ def evaluate_provider_flags(
 
     if ofcom is not None and infra is not None:
         strong_in_home = (
-            (ofcom.schema == "mym" and ofcom.score_median is not None and ofcom.score_median >= 3)
-            or (ofcom.data_indoor is not None and ofcom.data_indoor >= 4)
-        )
+            ofcom.schema == "mym" and ofcom.score_median is not None and ofcom.score_median >= 3
+        ) or (ofcom.data_indoor is not None and ofcom.data_indoor >= 4)
         if strong_in_home and (
             infra.nearest_distance_m is None or infra.nearest_distance_m > 2500.0
         ):
@@ -516,9 +548,8 @@ def evaluate_provider_flags(
             )
 
         outdoor_plus = (
-            (ofcom.schema == "mym" and ofcom.score_median is not None and ofcom.score_median >= 2)
-            or (ofcom.data_outdoor is not None and ofcom.data_outdoor >= 3)
-        )
+            ofcom.schema == "mym" and ofcom.score_median is not None and ofcom.score_median >= 2
+        ) or (ofcom.data_outdoor is not None and ofcom.data_outdoor >= 3)
         if (
             outdoor_plus
             and infra.sites_within_radius > 0
@@ -533,6 +564,105 @@ def evaluate_provider_flags(
     return tuple(flags)
 
 
+def _has_active_outage(live: LiveOperatorCoverage | None) -> bool:
+    """Return True if a live status indicates an active outage or RAN fault."""
+    if live is None or not live.live_status:
+        return False
+    st_l = live.live_status.lower()
+    return "active outage" in st_l or "ran issue:" in st_l
+
+
+def _has_n78_or_mid_high(
+    live: LiveOperatorCoverage | None,
+    infra: NetworkInfraSummary | None,
+) -> bool:
+    """Return True if n78 5G (live EE) or mid/high-band LTE/NR (CDX) is present."""
+    if live is not None:
+        for detail in live.band_details:
+            if "n78 (3.4 GHz)" in detail and "no n78" not in detail.lower():
+                return True
+    if infra is not None and infra.has_mid_high_band:
+        return True
+    return False
+
+
+def rank_providers(
+    assessments: Sequence[ProviderCoverageAssessment],
+) -> tuple[ProviderCoverageAssessment, ...]:
+    """Rank providers best-to-worst using live coverage, Ofcom score, and CDX distance."""
+
+    def _sort_key(a: ProviderCoverageAssessment) -> tuple[float, float, float, str]:
+        live_score = 0.0
+        if a.live is not None:
+            live_score = (
+                a.live.score_4g * 10
+                + a.live.score_5g * 3
+                + (1 if _has_n78_or_mid_high(a.live, a.infra) else 0)
+                - (5 if _has_active_outage(a.live) else 0)
+            )
+        ofcom_score = (
+            a.ofcom.score_median
+            if (a.ofcom is not None and a.ofcom.score_median is not None)
+            else -1.0
+        )
+        nearest_dist = (
+            a.infra.nearest_distance_m
+            if (a.infra is not None and a.infra.nearest_distance_m is not None)
+            else float("inf")
+        )
+        return (-live_score, -ofcom_score, nearest_dist, a.operator)
+
+    ordered = sorted(assessments, key=_sort_key)
+    return tuple(replace(item, rank=idx) for idx, item in enumerate(ordered, start=1))
+
+
+def build_neighbourhood_summary(
+    assessments: Sequence[ProviderCoverageAssessment],
+) -> str:
+    """Generate a concise 1-2 sentence summary highlighting the strongest providers."""
+    live_rows = [a for a in assessments if a.live is not None]
+    if not live_rows:
+        return ""
+
+    strong = [
+        a.operator
+        for a in live_rows
+        if a.live is not None
+        and a.live.score_4g >= 3
+        and a.live.score_5g >= 2
+        and not _has_active_outage(a.live)
+    ]
+    outdoors_only = [
+        a.operator
+        for a in live_rows
+        if a.live is not None and a.live.score_4g == 2
+    ]
+    no_n78 = [
+        a.operator
+        for a in live_rows
+        if a.live is not None
+        and any("no n78 (3.4 GHz)" in d for d in a.live.band_details)
+    ]
+    outages = [
+        f"{a.operator} ({a.live.live_status})"
+        for a in live_rows
+        if _has_active_outage(a.live) and a.live is not None
+    ]
+
+    parts: list[str] = []
+    if strong:
+        parts.append(f"Strongest predicted indoor 4G + 5G: {', '.join(strong)}.")
+    elif live_rows:
+        parts.append(f"Top ranked overall: {live_rows[0].operator}.")
+    if outdoors_only:
+        parts.append(f"4G outdoors only: {', '.join(outdoors_only)}.")
+    if no_n78:
+        parts.append(f"No 5G n78 (3.4 GHz): {', '.join(no_n78)}.")
+    if outages:
+        parts.append(f"Active alerts: {', '.join(outages)}.")
+    return " ".join(parts)
+
+
 def _format_ofcom_cell(ofcom: OfcomOperatorCoverage | None) -> str:
     """Format an operator's Ofcom prediction succinctly for table display."""
     if ofcom is None:
@@ -542,7 +672,9 @@ def _format_ofcom_cell(ofcom: OfcomOperatorCoverage | None) -> str:
             return "-"
         score_str = (
             f"{ofcom.score_min}-{ofcom.score_max}"
-            if ofcom.score_min is not None and ofcom.score_max is not None and ofcom.score_min != ofcom.score_max
+            if ofcom.score_min is not None
+            and ofcom.score_max is not None
+            and ofcom.score_min != ofcom.score_max
             else f"{int(round(ofcom.score_median))}"
         )
         return f"{score_str}/4 ({ofcom.label or '?'})"
@@ -578,11 +710,27 @@ def _format_infra_cell(infra: NetworkInfraSummary | None) -> str:
     return f"{infra.sites_within_radius} sites | nearest {nearest} | {bands}"
 
 
-def _print_coverage_report(report: CoverageReport, has_any_source: bool) -> None:
+def _format_live_details(live: LiveOperatorCoverage | None) -> str:
+    """Combine live band details and live outage/RAN status into one concise cell."""
+    if live is None:
+        return "-"
+    parts = list(live.band_details)
+    if live.live_status:
+        parts.append(live.live_status)
+    return " | ".join(parts) or "-"
+
+
+def _print_coverage_report(
+    report: CoverageReport,
+    show_live: bool,
+    show_ofcom: bool,
+    show_cdx: bool,
+    show_masts: bool,
+) -> None:
     """Print a human-readable coverage comparison report."""
     lat_s = format_coordinate(report.location.lat)
     lon_s = format_coordinate(report.location.lon)
-    print(f"Coverage report: {report.location.query} -> {lat_s}, {lon_s} (radius {report.radius_m:.0f} m)")
+    print(f"Coverage report: {report.location.query} -> {lat_s}, {lon_s}")
     meta = [
         p
         for p in (
@@ -596,34 +744,91 @@ def _print_coverage_report(report: CoverageReport, has_any_source: bool) -> None
         print(f"  Area: {' | '.join(meta)}")
     if report.ofcom_source:
         print(f"  Ofcom source: {report.ofcom_source}")
+    if report.live_sources:
+        print(f"  Live sources: {', '.join(report.live_sources)}")
 
-    if not has_any_source:
+    if not (show_live or show_ofcom or show_cdx or show_masts):
         print(
-            "\nTip: Supply --cdx <file.cdx>, --ofcom-api-key <key> (or OFCOM_API_KEY), "
-            "--ofcom-json <file.json>, or --include-osm-masts for full comparison data."
+            "\nTip: Remove --no-live / --no-masts or supply --cdx <file.cdx> / "
+            "--ofcom-json <file.json> for full comparison data."
         )
     else:
         print()
-        for assessment in report.providers:
-            print(
-                f"  {assessment.operator:<8} | Ofcom: {_format_ofcom_cell(assessment.ofcom):<34} | "
-                f"CDX: {_format_infra_cell(assessment.infra)}"
-            )
-            for flag in assessment.flags:
-                print(f"           ! {flag}")
+        if show_live:
+            header = f"  {'#':<2} {'Provider':<9} | {'4G':<24} | {'5G':<24} | Details / Status"
+            if show_ofcom:
+                header += " | Ofcom"
+            if show_cdx:
+                header += f" | CDX ({report.radius_m:.0f} m)"
+            print(header)
+            print("  " + "-" * (len(header) - 2))
+            for a in report.providers:
+                c4 = (a.live.cov_4g if a.live else None) or "-"
+                c5 = (a.live.cov_5g if a.live else None) or "-"
+                line = (
+                    f"  {a.rank or '-':<2} {a.operator:<9} | {c4:<24} | {c5:<24} | "
+                    f"{_format_live_details(a.live)}"
+                )
+                if show_ofcom:
+                    line += f" | {_format_ofcom_cell(a.ofcom)}"
+                if show_cdx:
+                    line += f" | {_format_infra_cell(a.infra)}"
+                print(line)
+                for flag in a.flags:
+                    print(f"     ! {flag}")
+        else:
+            for a in report.providers:
+                cols = [f"  {a.operator:<9}"]
+                if show_ofcom:
+                    cols.append(f"Ofcom: {_format_ofcom_cell(a.ofcom):<34}")
+                if show_cdx:
+                    cols.append(f"CDX: {_format_infra_cell(a.infra)}")
+                print(" | ".join(cols))
+                for flag in a.flags:
+                    print(f"           ! {flag}")
 
-    if report.osm_masts:
-        print(f"\nNearby OSM physical masts ({len(report.osm_masts)}):")
-        for mast in report.osm_masts:
-            ref = f" ref={mast.ref}" if mast.ref else ""
-            print(
-                f"  {mast.distance_m:6.0f} m {mast.cardinal:<2} | "
-                f"{mast.osm_type}/{mast.osm_id} | {mast.operator or 'untagged'}{ref}"
+        if report.summary:
+            print(f"\nSummary: {report.summary}")
+
+    if show_masts:
+        combined: list[tuple[float, str, str, str]] = []
+        for vm in report.voa_masts:
+            pc = f" [{vm.postcode}]" if vm.postcode else ""
+            ops = (
+                " (" + "/".join(UK_PLMN_TO_OPERATOR.get(p, p) for p in vm.inferred_plmns) + ")"
+                if vm.inferred_plmns
+                else ""
             )
+            combined.append(
+                (
+                    vm.distance_m,
+                    vm.cardinal,
+                    f"VOA  {vm.property_identifier}{pc}{ops}",
+                    vm.google_maps_url,
+                )
+            )
+        for om in report.osm_masts:
+            ref = f" ref={om.ref}" if om.ref else ""
+            combined.append(
+                (
+                    om.distance_m,
+                    om.cardinal,
+                    f"OSM  {om.osm_type}/{om.osm_id} ({om.operator or 'untagged'}){ref}",
+                    om.osm_url,
+                )
+            )
+        combined.sort(key=lambda row: row[0])
+        if combined:
+            print(f"\nNearby physical masts ({len(combined)}):")
+            for dist, card, desc, url in combined:
+                print(f"  {dist:6.0f} m {card:<2} | {desc}")
+                print(f"             {url}")
+        else:
+            print("\nNearby physical masts: none found within radius")
 
     print("\nVerification links:")
     for key, url in report.links.items():
-        print(f"  {key:<14}: {url}")
+        print(f"  {key:<20}: {url}")
 
 
 def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -643,6 +848,22 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         type=float,
         default=3000.0,
         help="CellDex infrastructure analysis radius in metres (default: 3000).",
+    )
+    parser.add_argument(
+        "--mast-radius-m",
+        type=float,
+        default=1000.0,
+        help="Search radius in metres for nearby VOA and OSM physical masts (default: 1000).",
+    )
+    parser.add_argument(
+        "--no-live",
+        action="store_true",
+        help="Skip live carrier coverage tile and status API lookups.",
+    )
+    parser.add_argument(
+        "--no-masts",
+        action="store_true",
+        help="Skip nearby VOA and OSM physical mast lookups.",
     )
     parser.add_argument(
         "--ofcom-api-key",
@@ -668,13 +889,13 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--include-osm-masts",
         action="store_true",
-        help="Also query OpenStreetMap Overpass for nearby physical masts.",
+        help="Backwards-compatible flag (nearby OSM + VOA masts are enabled by default).",
     )
     parser.add_argument(
         "--osm-radius-m",
         type=float,
-        default=500.0,
-        help="Overpass search radius in metres for --include-osm-masts (default: 500).",
+        default=None,
+        help="Optional override for Overpass search radius in metres (defaults to --mast-radius-m).",
     )
     parser.add_argument(
         "--json",
@@ -689,8 +910,8 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=prog,
         description=(
-            "Compare UK provider coverage predictions (Ofcom) against local "
-            "CellDex (.cdx) mapped masts and OSM physical structures."
+            "Compare UK provider coverage (live carrier tiles/status, optional Ofcom, "
+            "and local CellDex .cdx masts) plus nearby VOA/OSM physical structures."
         ),
     )
     parser.add_argument(
@@ -706,10 +927,30 @@ def run(args: argparse.Namespace) -> int:
     try:
         if args.radius_m <= 0:
             raise ValueError("--radius-m must be positive")
+        if args.mast_radius_m <= 0:
+            raise ValueError("--mast-radius-m must be positive")
         resolved = resolve_location(args.location)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+
+    live_by_op: dict[str, LiveOperatorCoverage] = {}
+    live_sources: list[str] = []
+    if not args.no_live:
+        live_client = LiveUkCoverageClient()
+        live_by_op = live_client.fetch_all(
+            resolved.lat,
+            resolved.lon,
+            postcode=resolved.postcode,
+        )
+        seen_src: set[str] = set()
+        for op in UK_OPERATORS:
+            cov = live_by_op.get(op)
+            if cov is not None:
+                for src in cov.sources:
+                    if src not in seen_src:
+                        seen_src.add(src)
+                        live_sources.append(src)
 
     ofcom_by_op: dict[str, OfcomOperatorCoverage] = {}
     ofcom_source: str | None = None
@@ -751,36 +992,55 @@ def run(args: argparse.Namespace) -> int:
             radius_m=args.radius_m,
         )
 
+    voa_masts: list[VoaMastCandidate] = []
     osm_masts: list[OsmMastCandidate] = []
-    if args.include_osm_masts:
-        overpass = OverpassMastClient()
+    show_masts = not bool(args.no_masts)
+    if show_masts:
+        osm_radius = args.osm_radius_m if args.osm_radius_m is not None else args.mast_radius_m
         try:
-            osm_masts = overpass.search_around(
+            voa_masts = VoaMastClient().search_around(
                 resolved.lat,
                 resolved.lon,
-                radius_m=args.osm_radius_m,
+                radius_m=args.mast_radius_m,
             )
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 2
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            voa_masts = []
+        try:
+            osm_masts = OverpassMastClient().search_around(
+                resolved.lat,
+                resolved.lon,
+                radius_m=osm_radius,
+            )
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            osm_masts = []
 
-    providers = tuple(
+    raw_providers = [
         ProviderCoverageAssessment(
             operator=op,
             ofcom=ofcom_by_op.get(op),
             infra=infra_by_op.get(op),
-            flags=evaluate_provider_flags(ofcom_by_op.get(op), infra_by_op.get(op)),
+            live=live_by_op.get(op),
+            flags=evaluate_provider_flags(
+                ofcom_by_op.get(op),
+                infra_by_op.get(op),
+                live=live_by_op.get(op),
+            ),
         )
         for op in UK_OPERATORS
-    )
-
+    ]
+    providers = rank_providers(raw_providers)
+    summary = build_neighbourhood_summary(providers)
     links = build_verification_links(resolved.lat, resolved.lon)
+
     report = CoverageReport(
         location=resolved,
         radius_m=args.radius_m,
         ofcom_source=ofcom_source,
         providers=providers,
         osm_masts=tuple(osm_masts),
+        voa_masts=tuple(voa_masts),
+        summary=summary,
+        live_sources=tuple(live_sources),
         links=links,
     )
 
@@ -788,8 +1048,13 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps(asdict(report), indent=2))
         return 0
 
-    has_any_source = bool(ofcom_source or args.cdx is not None or args.include_osm_masts)
-    _print_coverage_report(report, has_any_source=has_any_source)
+    _print_coverage_report(
+        report,
+        show_live=bool(not args.no_live and live_by_op),
+        show_ofcom=bool(ofcom_source),
+        show_cdx=bool(args.cdx is not None),
+        show_masts=show_masts,
+    )
     return 0
 
 

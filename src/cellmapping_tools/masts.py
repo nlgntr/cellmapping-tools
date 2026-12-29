@@ -32,6 +32,7 @@ from cellmapping_tools.celldex import _split_kv, _split_line, format_coordinate
 
 POSTCODES_IO_BASE = "https://api.postcodes.io/postcodes"
 OVERPASS_API_URL = "https://overpass-api.de/api/interpreter"
+VOA_SITES_API_URL = "https://uk-telecoms-sites.mastdatabase.co.uk/sites"
 USER_AGENT = f"cellmapping-tools/{__version__} (https://github.com/nlgntr/cellmapping-tools)"
 
 UK_PLMN_TO_OPERATOR: dict[str, str] = {
@@ -88,7 +89,10 @@ _OSM_OPERATOR_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"\b(?:cornerstone|ctil|beacon)\b", re.IGNORECASE), ("23410", "23415")),
     (re.compile(r"\bmbnl\b", re.IGNORECASE), ("23420", "23430")),
     (re.compile(r"\bvodafone\s*three\b|\bvodafonethree\b", re.IGNORECASE), ("23415", "23420")),
-    (re.compile(r"\b(?:o2|telefonica|telefónica|vmo2|mmo2)\b", re.IGNORECASE), ("23410",)),
+    (
+        re.compile(r"\b(?:o2|mm02|mmo2|cellnet|telefonica|telefónica|vmo2)\b", re.IGNORECASE),
+        ("23410",),
+    ),
     (re.compile(r"\b(?:vodafone|vf)\b", re.IGNORECASE), ("23415",)),
     (re.compile(r"\b(?:three|h3g|hutchison)\b", re.IGNORECASE), ("23420",)),
     (
@@ -170,6 +174,25 @@ class OsmMastCandidate:
     site_type: str | None
     inferred_plmns: tuple[str, ...]
     osm_url: str
+    google_maps_url: str
+    street_view_url: str
+
+
+@dataclass(frozen=True)
+class VoaMastCandidate:
+    """Rated UK telecom mast/rooftop site from the VOA Non-Domestic Rating List."""
+
+    voa_id: int | None
+    uarn: str | None
+    property_identifier: str
+    business_name: str | None
+    postcode: str | None
+    lat: float
+    lon: float
+    distance_m: float
+    bearing_deg: float
+    cardinal: str
+    inferred_plmns: tuple[str, ...]
     google_maps_url: str
     street_view_url: str
 
@@ -538,37 +561,49 @@ def build_verification_links(
     plmn: str | None = None,
     rat: str = "LTE",
 ) -> dict[str, str]:
-    """Build manual verification URLs (CellMapper, OSM, Google Maps, Street View, BIDB, Ofcom)."""
+    """Build manual verification URLs (CellMapper, OSM, Google Maps, Street View, BIDB, Ofcom).
+
+    When `plmn` is omitted, emits direct per-operator CellMapper links
+    (`cellmapper_ee`, `cellmapper_o2`, `cellmapper_three`, `cellmapper_vodafone`)
+    so every link opens directly on that provider's towers.
+    """
     lat_s = format_coordinate(lat)
     lon_s = format_coordinate(lon)
     rat_norm = rat.strip().upper()
     cm_type = "NR" if rat_norm == "NR" else "LTE"
 
-    cm_params: dict[str, str] = {"MCC": "234"}
-    if plmn:
-        raw_plmn = plmn.strip()
-        if re.fullmatch(r"234\d{2,3}", raw_plmn):
-            cm_params["MNC"] = raw_plmn[3:]
-        else:
-            norm = normalize_uk_plmn(raw_plmn)
-            cm_params["MNC"] = norm[3:]
-    cm_params.update(
-        {
+    def _cm_url(mnc: str) -> str:
+        params = {
+            "MCC": "234",
+            "MNC": mnc,
             "type": cm_type,
             "latitude": lat_s,
             "longitude": lon_s,
             "zoom": "16",
         }
-    )
+        return f"https://www.cellmapper.net/map?{urllib.parse.urlencode(params)}"
 
-    return {
-        "cellmapper": f"https://www.cellmapper.net/map?{urllib.parse.urlencode(cm_params)}",
-        "openstreetmap": f"https://www.openstreetmap.org/?mlat={lat_s}&mlon={lon_s}#map=17/{lat_s}/{lon_s}",
-        "google_maps": f"https://www.google.com/maps/search/?api=1&query={lat_s},{lon_s}",
-        "street_view": f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat_s},{lon_s}",
-        "bidb": "https://bidb.uk/",
-        "ofcom_map": "https://checker.ofcom.org.uk/en-gb/mobile-coverage",
-    }
+    links: dict[str, str] = {}
+    if plmn:
+        raw_plmn = plmn.strip()
+        mnc = raw_plmn[3:] if re.fullmatch(r"234\d{2,3}", raw_plmn) else normalize_uk_plmn(raw_plmn)[3:]
+        links["cellmapper"] = _cm_url(mnc)
+    else:
+        links["cellmapper_ee"] = _cm_url("30")
+        links["cellmapper_o2"] = _cm_url("10")
+        links["cellmapper_three"] = _cm_url("20")
+        links["cellmapper_vodafone"] = _cm_url("15")
+
+    links.update(
+        {
+            "openstreetmap": f"https://www.openstreetmap.org/?mlat={lat_s}&mlon={lon_s}#map=17/{lat_s}/{lon_s}",
+            "google_maps": f"https://www.google.com/maps/search/?api=1&query={lat_s},{lon_s}",
+            "street_view": f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat_s},{lon_s}",
+            "bidb": "https://bidb.uk/",
+            "ofcom_map": "https://checker.ofcom.org.uk/en-gb/mobile-coverage",
+        }
+    )
+    return links
 
 
 def _build_overpass_query(lat: float, lon: float, radius_m: float) -> str:
@@ -744,6 +779,122 @@ class OverpassMastClient:
         return candidates[: max(0, limit)]
 
 
+class VoaMastClient:
+    """Stdlib client querying VOA rated UK telecom mast/rooftop sites (OGL v3.0)."""
+
+    def __init__(
+        self,
+        endpoint: str = VOA_SITES_API_URL,
+        timeout_s: float = 15.0,
+        user_agent: str = USER_AGENT,
+        fetch_fn: Callable[[str], dict[str, Any]] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.endpoint = endpoint
+        self.timeout_s = timeout_s
+        self.user_agent = user_agent
+        self._sleep_fn = sleep_fn
+        self._fetch_fn = fetch_fn or (
+            lambda url: _default_get_json(
+                url,
+                timeout_s=self.timeout_s,
+                user_agent=self.user_agent,
+                sleep_fn=self._sleep_fn,
+            )
+        )
+
+    def search_around(
+        self,
+        lat: float,
+        lon: float,
+        radius_m: float = 1000.0,
+        plmn: str | None = None,
+        include_untagged: bool = True,
+        limit: int = 25,
+    ) -> list[VoaMastCandidate]:
+        """Return VOA rated telecom sites within `radius_m` metres of `(lat, lon)`."""
+        if not (_MIN_OVERPASS_RADIUS_M <= radius_m <= _MAX_OVERPASS_RADIUS_M):
+            raise ValueError(
+                f"radius_m={radius_m} out of range; expected "
+                f"{_MIN_OVERPASS_RADIUS_M:.0f}..{_MAX_OVERPASS_RADIUS_M:.0f}"
+            )
+        norm_plmn = normalize_uk_plmn(plmn) if plmn else None
+        match_plmns = {"23430", "23433"} if norm_plmn == "23430" else ({norm_plmn} if norm_plmn else set())
+
+        cos_lat = max(0.01, math.cos(math.radians(lat)))
+        d_lat = radius_m / 111_320.0
+        d_lon = radius_m / (111_320.0 * cos_lat)
+        params = urllib.parse.urlencode(
+            {
+                "ne_lat": f"{lat + d_lat:.6f}",
+                "ne_lng": f"{lon + d_lon:.6f}",
+                "sw_lat": f"{lat - d_lat:.6f}",
+                "sw_lng": f"{lon - d_lon:.6f}",
+            }
+        )
+        url = f"{self.endpoint}?{params}"
+        payload = self._fetch_fn(url)
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            return []
+
+        candidates: list[VoaMastCandidate] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                c_lat = float(row["lat"])
+                c_lon = float(row["lng"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            dist = haversine_m(lat, lon, c_lat, c_lon)
+            if dist > radius_m:
+                continue
+
+            prop_id = str(row.get("property identifier") or "").strip()
+            biz_name = str(row["business name"]).strip() if row.get("business name") else None
+            tag_text = {
+                "operator": biz_name or "",
+                "name": prop_id,
+            }
+            inferred = infer_plmns_from_osm_tags(tag_text)
+            if match_plmns:
+                if inferred:
+                    if not match_plmns.intersection(inferred):
+                        continue
+                elif not include_untagged:
+                    continue
+
+            brg = bearing_deg(lat, lon, c_lat, c_lon)
+            lat_s = format_coordinate(c_lat)
+            lon_s = format_coordinate(c_lon)
+            voa_id = row.get("id") if isinstance(row.get("id"), int) else None
+            postcode = str(row["postcode"]).strip() if row.get("postcode") else None
+            uarn = str(row["uarn"]).strip() if row.get("uarn") else None
+
+            candidates.append(
+                VoaMastCandidate(
+                    voa_id=voa_id,
+                    uarn=uarn,
+                    property_identifier=prop_id or "(unnamed site)",
+                    business_name=biz_name,
+                    postcode=postcode,
+                    lat=c_lat,
+                    lon=c_lon,
+                    distance_m=dist,
+                    bearing_deg=brg,
+                    cardinal=cardinal_direction(brg),
+                    inferred_plmns=inferred,
+                    google_maps_url=f"https://www.google.com/maps/search/?api=1&query={lat_s},{lon_s}",
+                    street_view_url=f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat_s},{lon_s}",
+                )
+            )
+
+        candidates.sort(key=lambda item: (item.distance_m, item.property_identifier))
+        return candidates[: max(0, limit)]
+
+
 def _format_site_cells(site: CdxSite) -> str:
     """Return a compact summary of a site's RATs and bands."""
     rats = sorted({cell.rat for cell in site.cells})
@@ -762,6 +913,8 @@ def _print_single_location_report(
     plmn: str | None,
     cdx_provided: bool,
     cdx_matches: list[NearbyCdxSite],
+    voa_candidates: list[VoaMastCandidate],
+    voa_skipped: bool,
     osm_candidates: list[OsmMastCandidate],
     osm_skipped: bool,
     links: dict[str, str],
@@ -794,6 +947,24 @@ def _print_single_location_report(
         else:
             print("\nNearby confirmed CellDex sites: none in range")
 
+    if not voa_skipped:
+        if voa_candidates:
+            print(f"\nVOA rated telecom mast sites ({len(voa_candidates)}):")
+            for cand in voa_candidates:
+                pc = f" [{cand.postcode}]" if cand.postcode else ""
+                ops = (
+                    " (" + "/".join(UK_PLMN_TO_OPERATOR.get(p, p) for p in cand.inferred_plmns) + ")"
+                    if cand.inferred_plmns
+                    else ""
+                )
+                print(
+                    f"  {cand.distance_m:6.0f} m {cand.cardinal:<2} | "
+                    f"{cand.property_identifier}{pc}{ops}"
+                )
+                print(f"             {cand.google_maps_url}")
+        else:
+            print("\nVOA rated telecom mast sites: none found")
+
     if not osm_skipped:
         if osm_candidates:
             print(f"\nOSM physical mast candidates ({len(osm_candidates)}):")
@@ -810,7 +981,7 @@ def _print_single_location_report(
 
     print("\nVerification links:")
     for key, url in links.items():
-        print(f"  {key:<14}: {url}")
+        print(f"  {key:<20}: {url}")
 
 
 def _run_batch_suggestions(
@@ -944,6 +1115,11 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="Skip OpenStreetMap Overpass queries in single-location mode.",
     )
     parser.add_argument(
+        "--no-voa",
+        action="store_true",
+        help="Skip VOA rated UK telecom mast site queries in single-location mode.",
+    )
+    parser.add_argument(
         "--strict-operator",
         action="store_true",
         help="When --plmn is set, exclude untagged OSM masts.",
@@ -1019,6 +1195,24 @@ def run(args: argparse.Namespace) -> int:
             target_plmn=norm_plmn,
         )[: max(0, args.limit)]
 
+    voa_candidates: list[VoaMastCandidate] = []
+    if not args.no_voa:
+        voa_client = VoaMastClient()
+        try:
+            voa_candidates = voa_client.search_around(
+                resolved.lat,
+                resolved.lon,
+                radius_m=args.radius_m,
+                plmn=norm_plmn,
+                include_untagged=not bool(args.strict_operator),
+                limit=args.limit,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        except (urllib.error.URLError, TimeoutError, OSError):
+            voa_candidates = []
+
     osm_candidates: list[OsmMastCandidate] = []
     if not args.no_osm:
         client = OverpassMastClient()
@@ -1034,6 +1228,8 @@ def run(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
+        except (urllib.error.URLError, TimeoutError, OSError):
+            osm_candidates = []
 
     links = build_verification_links(resolved.lat, resolved.lon, plmn=norm_plmn)
 
@@ -1043,6 +1239,7 @@ def run(args: argparse.Namespace) -> int:
             "radius_m": args.radius_m,
             "plmn": norm_plmn,
             "cdx_matches": [asdict(m) for m in cdx_matches],
+            "voa_candidates": [asdict(c) for c in voa_candidates],
             "osm_candidates": [asdict(c) for c in osm_candidates],
             "links": links,
         }
@@ -1055,6 +1252,8 @@ def run(args: argparse.Namespace) -> int:
         plmn=norm_plmn,
         cdx_provided=args.cdx is not None,
         cdx_matches=cdx_matches,
+        voa_candidates=voa_candidates,
+        voa_skipped=bool(args.no_voa),
         osm_candidates=osm_candidates,
         osm_skipped=bool(args.no_osm),
         links=links,

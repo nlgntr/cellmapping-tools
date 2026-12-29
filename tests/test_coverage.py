@@ -15,11 +15,15 @@ from cellmapping_tools import cli
 from cellmapping_tools.coverage import (
     OfcomCoverageClient,
     OfcomOperatorCoverage,
+    ProviderCoverageAssessment,
     analyze_cdx_coverage,
+    build_neighbourhood_summary,
     evaluate_provider_flags,
     parse_ofcom_response,
+    rank_providers,
 )
 from cellmapping_tools.masts import parse_cdx_sites
+from cellmapping_tools.uk_live_coverage import LiveOperatorCoverage
 
 
 class TestParseOfcomResponse(unittest.TestCase):
@@ -188,7 +192,60 @@ class TestInfraAnalysisAndFlags(unittest.TestCase):
 
 
 class TestCoverageCli(unittest.TestCase):
-    """Smoke tests for `cellmapping-tools coverage` CLI."""
+    """Smoke tests for `cellmapping-tools coverage` CLI and ranking/summary logic."""
+
+    def test_ranking_and_neighbourhood_summary(self) -> None:
+        raw = [
+            ProviderCoverageAssessment(
+                operator="EE",
+                ofcom=None,
+                infra=None,
+                flags=(),
+                live=LiveOperatorCoverage(
+                    operator="EE",
+                    cov_4g="Good outdoors",
+                    cov_5g="Good outdoors",
+                    score_4g=2,
+                    score_5g=2,
+                    band_details=("5G: no n78 (3.4 GHz), n1 (2100 MHz) outdoors",),
+                ),
+            ),
+            ProviderCoverageAssessment(
+                operator="O2",
+                ofcom=None,
+                infra=None,
+                flags=(),
+                live=LiveOperatorCoverage(
+                    operator="O2",
+                    cov_4g="Good indoors & outdoors",
+                    cov_5g="Good outdoors",
+                    score_4g=3,
+                    score_5g=2,
+                ),
+            ),
+            ProviderCoverageAssessment(
+                operator="Vodafone",
+                ofcom=None,
+                infra=None,
+                flags=(),
+                live=LiveOperatorCoverage(
+                    operator="Vodafone",
+                    cov_4g="Good indoors & outdoors",
+                    cov_5g="Good outdoors",
+                    score_4g=3,
+                    score_5g=2,
+                    live_status="Active outage footprint",
+                ),
+            ),
+        ]
+        ranked = rank_providers(raw)
+        self.assertEqual([p.operator for p in ranked], ["O2", "Vodafone", "EE"])
+        self.assertEqual([p.rank for p in ranked], [1, 2, 3])
+        summary = build_neighbourhood_summary(ranked)
+        self.assertIn("O2", summary)
+        self.assertIn("4G outdoors only: EE", summary)
+        self.assertIn("No 5G n78 (3.4 GHz): EE", summary)
+        self.assertIn("Active alerts: Vodafone", summary)
 
     def test_cli_coverage_offline_ofcom_json_and_cdx(self) -> None:
         cdx_text = "\n".join(
@@ -220,6 +277,8 @@ class TestCoverageCli(unittest.TestCase):
                         str(cdx_path),
                         "--ofcom-json",
                         str(ofcom_path),
+                        "--no-live",
+                        "--no-masts",
                     ]
                 )
             self.assertEqual(code, 0)
@@ -227,6 +286,7 @@ class TestCoverageCli(unittest.TestCase):
             self.assertIn("EE", text)
             self.assertIn("O2", text)
             self.assertIn("Only low-band LTE", text)
+            self.assertIn("cellmapper_ee", text)
 
             jbuf = io.StringIO()
             with redirect_stdout(jbuf):
@@ -238,6 +298,8 @@ class TestCoverageCli(unittest.TestCase):
                         str(cdx_path),
                         "--ofcom-json",
                         str(ofcom_path),
+                        "--no-live",
+                        "--no-masts",
                         "--json",
                     ]
                 )

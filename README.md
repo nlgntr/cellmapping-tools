@@ -13,8 +13,8 @@ CLI utilities for UK mobile cell mapping and [btsearch](https://github.com/btsea
 ## Tools Included
 
 - **`o2-cell-lookup`** (`cellmapping-tools o2-lookup`) — converts O₂ UK (`23410`) 4G LTE 28-bit ECI, 5G NR 36-bit NCI, and 6-digit O₂/TEF CSR ID (`csr:<id>`) identifiers into SpatialBuzz queries, looks up WGS84 GPS coordinates and CSR site IDs via O₂'s public SpatialBuzz coverage checker, and optionally updates and validates CellDex (`.cdx`) files.
-- **`cellmapping-tools masts`** — finds UK physical telecom masts via OpenStreetMap Overpass, matches nearby confirmed CellDex (`.cdx`) JV co-locations (**Cornerstone / Beacon**, **MBNL**, and **VodafoneThree MOCN**), resolves UK postcodes via Postcodes.io, and generates manual verification deep links (CellMapper, OpenStreetMap, Google Maps, Street View, BIDB, and Ofcom Map Your Mobile).
-- **`cellmapping-tools coverage`** — compares EE, O₂, Three, and Vodafone at a UK postcode or coordinate by combining optional Ofcom Mobile Coverage API predictions (live via `Ocp-Apim-Subscription-Key` or offline via `--ofcom-json`) with local CellDex (`.cdx`) mapped mast/band analysis and optional OSM physical masts, flagging potential not-spots, over-predictions, and low-band-only capacity limits.
+- **`cellmapping-tools masts`** — finds UK physical telecom masts via the VOA Non-Domestic Rating List and OpenStreetMap Overpass, matches nearby confirmed CellDex (`.cdx`) JV co-locations (**Cornerstone / Beacon**, **MBNL**, and **VodafoneThree MOCN**), resolves UK postcodes via Postcodes.io, and generates direct per-operator verification links (CellMapper, OpenStreetMap, Google Maps, Street View, BIDB, and Ofcom Map Your Mobile).
+- **`cellmapping-tools coverage`** — compares EE, O₂, Three, and Vodafone live at any UK postcode or coordinate (zero API keys or `.cdx` required!) using carrier coverage tiles (`coveragetiles.com`), Three's live `rigview` checker/RAN status, Vodafone's ArcGIS outage footprint check, and nearby VOA/OSM physical masts — with optional Ofcom API/JSON and local CellDex (`.cdx`) band analysis, provider rankings, and not-spot/discrepancy flags.
 
 ## Installation & Quick Start
 
@@ -178,39 +178,68 @@ Add `--osm` in batch mode to query Overpass per site, `--strict-operator` to exc
 | `--suggest-for-plmn <op>` | — | Batch mode with `--cdx`: suggest JV/OSM matches for confirmed sites of this PLMN (read-only) |
 | `--osm` | off | Enable Overpass queries during `--suggest-for-plmn` batch mode |
 | `--no-osm` | off | Skip OpenStreetMap Overpass queries in single-location mode |
-| `--strict-operator` | off | Exclude untagged OSM masts when `--plmn` is set |
-| `--limit <n>` | `15` | Maximum number of OSM/JV candidates to return |
+| `--no-voa` | off | Skip VOA rated UK telecom mast site queries in single-location mode |
+| `--strict-operator` | off | Exclude untagged OSM/VOA masts when `--plmn` is set |
+| `--limit <n>` | `15` | Maximum number of OSM/VOA/JV candidates to return |
 | `--json` | off | Output results as JSON |
 
 ## Coverage Accuracy Companion (`coverage`)
 
-Use `cellmapping-tools coverage` to compare EE, O₂, Three, and Vodafone at a postcode or coordinate:
+Use `cellmapping-tools coverage` to compare EE, O₂, Three, and Vodafone live at any UK postcode or coordinate (works out of the box with no API keys or `.cdx` file):
 
 ```bash
-# Quick postcode-only neighbourhood scan with nearby OSM masts and verification links
-cellmapping-tools coverage "SW1A 1AA" --include-osm-masts --osm-radius-m 1000
+cellmapping-tools coverage "SW1A 1AA"
+```
 
-# Local CellDex infrastructure + band analysis (offline for coordinates)
+Example output:
+
+```text
+Coverage report: SW1A 1AA -> 51.50101, -0.141563
+  Area: SW1A 1AA | Westminster | England
+  Live sources: ee-tiles, o2-tiles, three-tiles, three-rigview, vf-tiles, vf-outage
+
+  #  Provider  | 4G                       | 5G                       | Details / Status
+  -------------------------------------------------------------------------------------
+  1  EE        | Good indoors & outdoors  | Good indoors & outdoors  | 4G: B20 in/out, B3 in/out, B7 in/out | 5G: n78 (3.4 GHz) in/out, n1 (2100 MHz) outdoors
+  2  Vodafone  | Good indoors & outdoors  | Good indoors & outdoors  | No outage
+  3  O2        | Good indoors & outdoors  | Good outdoors            | -
+  4  Three     | Good indoors & outdoors  | Good outdoors            | Three checker: 4G Good, 5G live | No RAN issues
+
+Summary: Strongest predicted indoor 4G + 5G: EE, Vodafone, O2, Three.
+
+Nearby physical masts (33):
+     101 m SE | VOA  O2 SITE (21238) AT ST JAMES COURT HOTEL 41-54, BUCKINGHAM GATE, LONDON [SW1E 6BS] (O2)
+     146 m S  | VOA  O2 (5929), BUCKINGHAM GATE, LONDON [SW1E 6JP] (O2)
+     288 m SE | VOA  O2 SITE (7482) AT THE COLONIES 25, WILFRED STREET, LONDON [SW1E 6PR] (O2)
+     ...
+```
+
+Additional modes:
+
+```bash
+# Add local CellDex infrastructure + band analysis
 cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx
 
-# Compare saved Ofcom JSON predictions against local CellDex mapped masts
-cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx --ofcom-json ofcom-response.json
+# Compare saved Ofcom JSON predictions against local CellDex mapped masts (offline)
+cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx --ofcom-json ofcom-response.json --no-live --no-masts
 
 # Query live Ofcom Mobile Coverage API (requires Developer Portal subscription key)
 OFCOM_API_KEY=... OFCOM_MOBILE_URL="https://api-proxy.ofcom.org.uk/<your-path>/{postcode}" \
-  cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx --include-osm-masts
+  cellmapping-tools coverage "SW1A 1AA" --cdx cells.cdx
 ```
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `--cdx <path>` | — | Local CellDex (`.cdx`) file for nearby mast and band analysis |
 | `--radius-m <m>` | `3000` | CellDex infrastructure analysis radius in metres |
+| `--mast-radius-m <m>` | `1000` | Search radius in metres for nearby VOA and OSM physical masts |
+| `--no-live` | off | Skip live carrier coverage tile and status API lookups |
+| `--no-masts` | off | Skip nearby VOA and OSM physical mast lookups |
 | `--ofcom-api-key <key>` | `$OFCOM_API_KEY` | Ofcom Developer Portal subscription key |
 | `--ofcom-url <tpl>` | `$OFCOM_MOBILE_URL` | Ofcom mobile endpoint URL template with `{postcode}` |
 | `--ofcom-json <path>` | — | Load a saved Ofcom Mobile Coverage API JSON response offline |
 | `--uprn <id>` | — | Optional UPRN selector when the Ofcom response contains multiple premises |
-| `--include-osm-masts` | off | Also query OpenStreetMap Overpass for nearby physical masts |
-| `--osm-radius-m <m>` | `500` | Overpass search radius in metres for `--include-osm-masts` |
+| `--osm-radius-m <m>` | `--mast-radius-m` | Optional override for Overpass search radius in metres |
 | `--json` | off | Output the coverage report as JSON |
 
 > **Note:** Ofcom decommissioned its legacy mobile API endpoint on **30 November 2026** in favour of separate 2G and 4G/5G APIs at `https://api.ofcom.org.uk`. Pass `--ofcom-url` (or set `OFCOM_MOBILE_URL`) with the `{postcode}` URL template from your Ofcom Developer Portal subscription.
@@ -245,6 +274,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 - The CellDex (`.cdx`) file format was designed and documented by **[btsearch](https://github.com/btsearch/android)** ([`btsearch/btsearch`](https://github.com/btsearch/btsearch)). This package implements an independent Python validator for the format.
 - Optional reverse-geocoded labels returned by `--reverse-geocode` and physical mast data from `masts` / `--include-osm-masts` use [OpenStreetMap](https://www.openstreetmap.org/copyright) data via Nominatim and Overpass (© OpenStreetMap contributors, licensed under the [Open Database License (ODbL)](https://opendatacommons.org/licenses/odbl/)).
 - UK postcode resolution uses [Postcodes.io](https://postcodes.io/) (contains Royal Mail, ONS, and OS data © Crown copyright, Open Government Licence).
+- Rated UK telecom mast sites come from the Valuation Office Agency Non-Domestic Rating List (Open Government Licence v3.0) via [mastdatabase.co.uk](https://mastdatabase.co.uk/), and live coverage tile sampling uses public carrier coverage tile archives hosted at `coveragetiles.com`.
 - Optional coverage predictions in `coverage` use [Ofcom Connected Nations](https://api.ofcom.org.uk/) data (Open Government Licence v3.0).
 
 ## Disclaimer
