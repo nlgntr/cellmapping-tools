@@ -68,6 +68,7 @@ class MeasurementSample:
     rsrp_dbm: float | None = None
     accuracy_m: float | None = None
     serving: bool = True
+    ta: int | None = None
 
 
 @dataclass(frozen=True)
@@ -456,6 +457,14 @@ def _decode_gpkg_point(blob: Any) -> tuple[float, float] | None:
     return (lat, lon)
 
 
+def _parse_timing_advance(value: Any) -> int | None:
+    """Parse a valid LTE/NR Timing Advance step (`0 <= ta < 1282`), ignoring sentinels."""
+    ta_val = _parse_int_value(value)
+    if ta_val is None or ta_val >= 1282:
+        return None
+    return ta_val
+
+
 def _normalize_row_to_sample(
     raw_row: dict[str, Any],
     *,
@@ -549,6 +558,7 @@ def _normalize_row_to_sample(
         _first_present(row, ("accuracy", "gps_accuracy", "h_acc", "horizontal_accuracy"))
     )
     accuracy_m = accuracy_raw if (accuracy_raw is not None and accuracy_raw >= 0.0) else None
+    ta = _parse_timing_advance(_first_present(row, ("ta", "timing_advance", "timingadvance")))
 
     return MeasurementSample(
         plmn=plmn,
@@ -561,6 +571,7 @@ def _normalize_row_to_sample(
         rsrp_dbm=rsrp_dbm,
         accuracy_m=accuracy_m,
         serving=serving,
+        ta=ta,
     )
 
 

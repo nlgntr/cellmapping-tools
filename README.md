@@ -17,6 +17,7 @@ CLI utilities for UK mobile cell mapping and [Towerbird](https://github.com/btse
 - **`cellmapping-tools coverage`** — compares EE, O₂, Three, and Vodafone live at any UK postcode or coordinate (zero API keys or `.cdx` required!) using carrier coverage tiles (`coveragetiles.com`), Three's live `rigview` checker/RAN status, Vodafone's ArcGIS outage footprint check, and nearby VOA/OSM physical masts — with optional Ofcom API/JSON and local CellDex (`.cdx`) band analysis, provider rankings, and not-spot/discrepancy flags.
 - **`cellmapping-tools validate`, `split` & `merge`** — batch-validates `.cdx` files/directories (strict `celldex 1` rules plus UK coordinate, PLMN, and commercial LTE/NR band checks), splits combined multi-network exports into `<plmn>/<POSTCODE_AREA>.cdx` files via bulk Postcodes.io lookups, and merges multiple `.cdx` files into deduplicated, deterministically sorted output files (ideal for community dataset CI).
 - **`cellmapping-tools azimuths`** — clean-room sector azimuth (`az=0..359`) estimator for confirmed `.cdx` sites using RSRP-weighted circular statistics and ~11 m spatial grid deduplication over your own GPS-tagged serving-cell logs (CSV/TSV/NTM/gz, JSON/NDJSON/GeoJSON, and read-only SQLite including Tower Collector exports).
+- **`cellmapping-tools locate`** — clean-room mast locator for unmapped EE/Vodafone/Three/O₂ nodes combining RSRP-weighted peak estimation, calibrated LTE Timing Advance (`ta`) optimization, and physical candidate snapping against confirmed CellDex JV pins, batched OpenStreetMap masts, and VOA rated telecom sites (with Google Maps & Street View links).
 
 ## Installation & Quick Start
 
@@ -296,6 +297,23 @@ Supported self-recorded formats (plain or `.gz` for text/JSON):
 - Read-only SQLite / GeoPackage: `.db`, `.sqlite`, `.sqlite3`, `.gpkg` (including Tower Collector's 3-table schema and older Android Network Survey GeoPackages)
 
 Only confirmed sites (numeric `lat`/`lon`) are updated; neighbor-cell rows, very close/distant samples (`--min-distance-m 50`, `--max-distance-m 10000`), poor GPS fixes (`--max-gps-accuracy-m 50`), and scattered/omni cells (`--min-concentration 0.45`) are filtered out automatically, and ~11 m spatial grid deduplication prevents stationary dwell time from skewing bearings.
+
+## Locate Unmapped Masts from Drive Logs (`locate`)
+
+Estimate unmapped EE, Vodafone, Three, or O₂ eNB/gNB locations strictly from your own GPS + serving-cell logs and snap each estimate to open UK physical mast candidates for quick manual verification (no CellMapper/OpenCelliD/BeaconDB):
+
+```bash
+# Find unmapped multi-sector EE nodes and snap to OSM/VOA/MBNL candidates
+cellmapping-tools locate --logs my-drive-logs/ --cdx data/23410/ --plmn ee --min-sectors 2
+
+# Self-check calibration accuracy against already-confirmed O2 nodes (offline)
+cellmapping-tools locate --logs my-drive-logs/ --cdx data/23410/ --plmn o2 --include-mapped --no-osm --no-voa
+```
+
+- Uses **RSRP-weighted peak estimation** plus robust **LTE Timing Advance (`ta`) ring fitting** (default `--ta-bias-m 150`, calibrated against confirmed UK O₂ masts).
+- Scores 4 confidence tiers (`very_high`, `high`, `medium`, `low`) using TA availability, active sector count (`>= 3` points/sector), 2D track aspect ratio (distinguishing straight roads from loops), and operator-matched physical mast corroboration within `250 m`. Filter with `--min-confidence`.
+- Matches nearby **confirmed CellDex JV co-locations** (Cornerstone / Beacon, MBNL, VodafoneThree MOCN), **exact OpenStreetMap masts** (via a single batched Overpass bbox query when area span ≤ 0.6°), and **VOA rated telecom sites** (`~approx`).
+- Prints ranked candidates with direct **Google Maps** and **Street View** links for quick visual verification before adding confirmed pins to a `.cdx` dataset.
 
 ## Opt-In Reverse Geocoding
 

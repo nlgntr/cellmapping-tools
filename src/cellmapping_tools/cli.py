@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
-from cellmapping_tools import __version__, azimuths, cdx_ops, coverage, masts, o2_lookup
+from cellmapping_tools import __version__, azimuths, cdx_ops, coverage, locate, masts, o2_lookup
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -99,6 +99,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     azimuths.configure_parser(azimuths_parser)
     azimuths_parser.set_defaults(handler=azimuths.run)
+
+    locate_parser = subparsers.add_parser(
+        "locate",
+        help="Estimate unmapped mast positions from drive logs and snap to OSM/VOA/JV candidates.",
+        description=(
+            "Clean-room mast locator combining RSRP-weighted peak estimation, calibrated LTE "
+            "Timing Advance rings, and open physical mast snapping (confirmed CellDex JV "
+            "pins, OpenStreetMap Overpass, and VOA rated telecom sites)."
+        ),
+    )
+    locate.configure_parser(locate_parser)
+    locate_parser.set_defaults(handler=locate.run)
 
     return parser
 
