@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/github/license/nlgntr/cellmapping-tools)](https://github.com/nlgntr/cellmapping-tools/blob/main/LICENSE)
 [![CI](https://github.com/nlgntr/cellmapping-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/nlgntr/cellmapping-tools/actions/workflows/ci.yml)
 
-CLI utilities for UK mobile cell mapping and [btsearch](https://github.com/btsearch/android) CellDex (`.cdx`) files.
+CLI utilities for UK mobile cell mapping and [Towerbird](https://github.com/btsearch/android) (formerly btsearch) CellDex (`.cdx`) files.
 
 - **Zero runtime dependencies** — Python standard library only (Python 3.10+).
 - **Two convenient entry points** — use `cellmapping-tools <command>` or direct shorthand commands like `o2-cell-lookup`.
@@ -263,7 +263,7 @@ Designed for maintaining community `.cdx` repositories (such as `uk-celldex`) vi
 # Validate every .cdx file recursively with strict UK band/coord/PLMN checks
 cellmapping-tools validate --strict-uk --uk-only data/
 
-# Preview splitting a combined btsearch .cdx export into data/<plmn>/<AREA>.cdx
+# Preview splitting a combined Towerbird .cdx export into data/<plmn>/<AREA>.cdx
 cellmapping-tools split combined.cdx --output-dir data/ --confirmed-only --uk-only --dry-run
 
 # Write/merge split files while omitting specific postcode areas for privacy
@@ -322,7 +322,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 ## Attribution
 
-- The CellDex (`.cdx`) file format was designed and documented by **[btsearch](https://github.com/btsearch/android)** ([`btsearch/btsearch`](https://github.com/btsearch/btsearch)). This package implements an independent Python validator for the format.
+- The CellDex (`.cdx`) file format was designed and documented by **[Towerbird](https://github.com/btsearch/android)** (formerly btsearch; [`btsearch/btsearch`](https://github.com/btsearch/btsearch)). This package implements an independent Python validator for the format.
 - Optional reverse-geocoded labels returned by `--reverse-geocode` and physical mast data from `masts` / `--include-osm-masts` use [OpenStreetMap](https://www.openstreetmap.org/copyright) data via Nominatim and Overpass (© OpenStreetMap contributors, licensed under the [Open Database License (ODbL)](https://opendatacommons.org/licenses/odbl/)).
 - UK postcode resolution uses [Postcodes.io](https://postcodes.io/) (contains Royal Mail, ONS, and OS data © Crown copyright, Open Government Licence).
 - Rated UK telecom mast sites come from the Valuation Office Agency Non-Domestic Rating List (Open Government Licence v3.0) via [mastdatabase.co.uk](https://mastdatabase.co.uk/), and live coverage tile sampling uses public carrier coverage tile archives hosted at `coveragetiles.com`.
